@@ -1077,7 +1077,7 @@ class T1BiometricClient:
         except Exception as exc:
             logging.debug("Cancel operation returned: %s", exc)
 
-    def match_once(self, user_id: int = 501, timeout_s: float = 10.0) -> tuple[str, int, bytes]:
+    def match_once(self, user_id: int = 501, timeout_s: float = 120.0, stop_event: Optional[threading.Event] = None) -> tuple[str, int, bytes]:
         from contextlib import ExitStack
         keybag_path = pathlib.Path(__file__).resolve().parent.parent / "t1_state" / "keybag.state"
         with self._lock, ExitStack() as stack:
@@ -1099,6 +1099,8 @@ class T1BiometricClient:
             deadline = time.monotonic() + timeout_s
             try:
                 while True:
+                    if stop_event is not None and stop_event.is_set():
+                        return "timeout", 0, b"\x00" * 16
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return "timeout", 0, b"\x00" * 16
@@ -1542,7 +1544,9 @@ class T1LiveBridgeServer(TouchIDSensorServer):
         fdr: FDRDataArchive,
         biometric_client: Optional[T1BiometricClient] = None,
         biometric_user_id: int = 501,
-        capture_timeout_s: float = 10.0,
+        capture_timeout_s: float = 120.0,
+        t1_ready_event: Optional[threading.Event] = None,
+        t1_init_failed: Optional[threading.Event] = None,
         verbose: bool = False,
     ) -> None:
         super().__init__(pipe_name=pipe_name, default_sim_mode=default_sim_mode, verbose=verbose)
@@ -1550,8 +1554,23 @@ class T1LiveBridgeServer(TouchIDSensorServer):
         self.biometric_client = biometric_client
         self.biometric_user_id = biometric_user_id
         self.capture_timeout_s = capture_timeout_s
+        self.t1_ready_event = t1_ready_event
+        self.t1_init_failed = t1_init_failed
+        self._had_client: bool = False
 
     def handle_frame(self, frame: PacketFrame) -> bytes:
+        self._had_client = True
+        if self.t1_ready_event is not None and not self.t1_ready_event.is_set():
+            if frame.msg_type != CMD_PING:
+                logging.info(
+                    "Holding Named Pipe cmd=0x%04X while T1 hardware finishes cold-boot init...",
+                    frame.msg_type,
+                )
+                self.t1_ready_event.wait(timeout=20.0)
+        if self.t1_init_failed is not None and self.t1_init_failed.is_set():
+            return encode_packet(
+                RSP_ERROR, frame.seq_id, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(frame.msg_type, 0x05)
+            )
         if self.biometric_client is None:
             return super().handle_frame(frame)
 
@@ -1596,6 +1615,7 @@ class T1LiveBridgeServer(TouchIDSensorServer):
                 outcome, matched_uid, ident = self.biometric_client.match_once(
                     user_id=self.biometric_user_id,
                     timeout_s=self.capture_timeout_s,
+                    stop_event=getattr(self, "service_stop_event", None),
                 )
             except Exception as exc:
                 logging.error("Live T1 match_once error: %s", exc)
@@ -1712,16 +1732,47 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Force 0x40 master+user catacomb restore even if identities are already loaded in RAM",
     )
+    parser.add_argument(
+        "--service",
+        action="store_true",
+        help="Run as a native Win32 SCM Windows Service (T1TouchIDBridge)",
+    )
+    parser.add_argument(
+        "--capture-timeout",
+        type=float,
+        default=120.0,
+        help="Seconds to wait for a finger touch during CMD_CAPTURE_SAMPLE (default: 120.0)",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=pathlib.Path,
+        default=None,
+        help="Optional log file path (used in --service mode)",
+    )
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(
+    argv: Optional[list[str]] = None,
+    service_ready_event: Optional[threading.Event] = None,
+    service_stop_event: Optional[threading.Event] = None,
+) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    logging.root.handlers.clear()
+    log_handlers: list[logging.Handler] = []
+    if args.log_file is not None:
+        args.log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_handlers.append(logging.FileHandler(args.log_file, mode="a", encoding="utf-8"))
+    if not args.service or args.log_file is None:
+        log_handlers.append(logging.StreamHandler())
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%H:%M:%S",
+        handlers=log_handlers,
     )
+    if args.service:
+        logging.info("=== T1TouchIDBridge SCM Service starting (PID=%d) ===", os.getpid())
 
     fdr = FDRDataArchive(args.fdr_path)
     fdr.log_summary()
@@ -1736,52 +1787,79 @@ def main(argv: Optional[list[str]] = None) -> int:
     ipv6_stack: Optional[UserSpaceIpv6TcpStack] = None
     biometric_client: Optional[T1BiometricClient] = None
     xart_server: Optional[XartStorageServer] = None
+    t1_ready_event: Optional[threading.Event] = None
+    t1_init_failed: Optional[threading.Event] = None
+
+    def _init_live_t1() -> None:
+        nonlocal ncm_link, ipv6_stack, biometric_client, xart_server
+        ncm_link = WinUsbNcmLink()
+        ncm_link.open()
+        ipv6_stack = UserSpaceIpv6TcpStack(ncm_link)
+        ipv6_stack.start()
+
+        xart_server = XartStorageServer(stack=ipv6_stack, xart_path=args.xart_path)
+        xart_server.start()
+
+        biometric_client = T1BiometricClient(stack=ipv6_stack, port=BIOMETRIC_SERVICE_PORT)
+        biometric_client.connect()
+        biometric_client.ensure_fdr_calibration(fdr)
+        enrolled = biometric_client.restore_catacombs(user_id=args.user_id, force_restore=args.force_restore)
+        logging.info("T1 Mesa enrolled identities count: %d", len(enrolled))
+
+    def _cold_boot_rearm_wbiosrvc(srv: T1LiveBridgeServer) -> None:
+        import subprocess
+        time.sleep(0.6)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetTickCount64.restype = ctypes.c_uint64
+        uptime_ms = int(k32.GetTickCount64())
+        if uptime_ms >= 120_000 or srv._had_client:
+            return
+        logging.info(
+            "Cold-boot startup detected (uptime=%.1fs, no WbioSrvc client yet); restarting WbioSrvc to re-arm Windows Hello...",
+            uptime_ms / 1000.0,
+        )
+        try:
+            subprocess.run(["sc.exe", "stop", "WbioSrvc"], capture_output=True, timeout=10)
+            for _ in range(18):
+                q = subprocess.run(["sc.exe", "query", "WbioSrvc"], capture_output=True, text=True, timeout=5)
+                if "STOPPED" in q.stdout:
+                    break
+                time.sleep(0.3)
+            subprocess.run(["sc.exe", "start", "WbioSrvc"], capture_output=True, timeout=10)
+            logging.info("Cold-boot WbioSrvc re-arm complete.")
+        except Exception as exc:
+            logging.warning("Cold-boot WbioSrvc re-arm skipped: %s", exc)
 
     if args.mode in ("live-t1", "live-usb"):
-        ncm_link = WinUsbNcmLink()
-        try:
-            ncm_link.open()
-            ipv6_stack = UserSpaceIpv6TcpStack(ncm_link)
-            ipv6_stack.start()
-
-            xart_server = XartStorageServer(stack=ipv6_stack, xart_path=args.xart_path)
-            xart_server.start()
-
-            biometric_client = T1BiometricClient(stack=ipv6_stack, port=BIOMETRIC_SERVICE_PORT)
-            biometric_client.connect()
-            biometric_client.ensure_fdr_calibration(fdr)
-            enrolled = biometric_client.restore_catacombs(user_id=args.user_id, force_restore=args.force_restore)
-            logging.info("T1 Mesa enrolled identities count: %d", len(enrolled))
-
-            if args.enroll:
-                logging.info("Place and lift your finger repeatedly on the Touch ID sensor to enroll...")
-                new_id = biometric_client.enroll_finger(user_id=args.user_id)
-                if new_id is None:
-                    logging.error("Touch ID enrollment did not complete.")
-                    return 1
-
-            if args.match_test:
-                logging.info("Touch the Touch ID sensor now to test live matching...")
-                outcome, uid, ident = biometric_client.match_once(user_id=args.user_id, timeout_s=15.0)
-                logging.info("Live match test result: outcome=%s uid=%d ident=%s", outcome, uid, ident.hex())
-                return 0 if outcome == "matched" else 2
-        except Exception as exc:
-            if isinstance(exc, OSError):
-                logging.error(
-                    "WinUSB / CDC-NCM transport error (%s). Verify MI_04, MI_05, and MI_07 are bound to WinUSB.",
-                    exc,
-                )
-            else:
+        if args.enroll or args.match_test:
+            try:
+                _init_live_t1()
+                assert biometric_client is not None
+                if args.enroll:
+                    logging.info("Place and lift your finger repeatedly on the Touch ID sensor to enroll...")
+                    new_id = biometric_client.enroll_finger(user_id=args.user_id)
+                    if new_id is None:
+                        logging.error("Touch ID enrollment did not complete.")
+                        return 1
+                if args.match_test:
+                    logging.info("Touch the Touch ID sensor now to test live matching...")
+                    outcome, uid, ident = biometric_client.match_once(user_id=args.user_id, timeout_s=15.0)
+                    logging.info("Live match test result: outcome=%s uid=%d ident=%s", outcome, uid, ident.hex())
+                    return 0 if outcome == "matched" else 2
+            except Exception as exc:
                 logging.error("Live T1 BiometricKit / SEP session error: %s", exc)
-            if xart_server is not None:
-                xart_server.stop_event.set()
-            if biometric_client is not None:
-                biometric_client.close()
-            if ipv6_stack is not None:
-                ipv6_stack.stop()
-            if ncm_link is not None:
-                ncm_link.close()
-            return 1
+                if xart_server is not None:
+                    xart_server.stop_event.set()
+                if biometric_client is not None:
+                    biometric_client.close()
+                if ipv6_stack is not None:
+                    ipv6_stack.stop()
+                if ncm_link is not None:
+                    ncm_link.close()
+                return 1
+        else:
+            t1_ready_event = threading.Event()
+            t1_init_failed = threading.Event()
 
     server = T1LiveBridgeServer(
         pipe_name=args.pipe_name,
@@ -1789,17 +1867,98 @@ def main(argv: Optional[list[str]] = None) -> int:
         fdr=fdr,
         biometric_client=biometric_client,
         biometric_user_id=args.user_id,
+        capture_timeout_s=args.capture_timeout,
+        t1_ready_event=t1_ready_event,
+        t1_init_failed=t1_init_failed,
         verbose=args.verbose,
     )
 
-    def _handle_sigint(_signum: int, _frame: object) -> None:
-        logging.info("Shutdown signal received; stopping bridge...")
+    if t1_ready_event is not None and t1_init_failed is not None:
+        def _bg_init() -> None:
+            max_attempts = 6 if args.service else 1
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    _init_live_t1()
+                    server.biometric_client = biometric_client
+                    t1_ready_event.set()
+                    if service_ready_event is not None:
+                        time.sleep(0.15)
+                        service_ready_event.set()
+                    if not args.service:
+                        _cold_boot_rearm_wbiosrvc(server)
+                    return
+                except Exception as exc:
+                    if attempt < max_attempts:
+                        logging.warning(
+                            "T1 init attempt %d/%d not ready yet (%s); retrying in 1.5s...",
+                            attempt,
+                            max_attempts,
+                            exc,
+                        )
+                        if xart_server is not None:
+                            xart_server.stop_event.set()
+                        if biometric_client is not None:
+                            biometric_client.close()
+                        if ipv6_stack is not None:
+                            ipv6_stack.stop()
+                        if ncm_link is not None:
+                            ncm_link.close()
+                        time.sleep(1.5)
+                        continue
+                    if isinstance(exc, OSError):
+                        logging.error(
+                            "WinUSB / CDC-NCM transport error (%s). Verify MI_04, MI_05, and MI_07 are bound to WinUSB.",
+                            exc,
+                        )
+                    else:
+                        logging.error("Live T1 BiometricKit / SEP session error: %s", exc)
+                    t1_init_failed.set()
+                    t1_ready_event.set()
+                    server.running = False
+                    if service_ready_event is not None:
+                        service_ready_event.set()
+
+        threading.Thread(target=_bg_init, name="t1-live-init", daemon=True).start()
+    elif service_ready_event is not None:
+        service_ready_event.set()
+
+    def _request_stop(reason: str) -> None:
+        logging.info("%s; stopping bridge...", reason)
         server.running = False
         if xart_server is not None:
             xart_server.stop_event.set()
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.CreateFileW(args.pipe_name, 0xC0000000, 0, None, 3, 0, None)
+            if h and h != wintypes.HANDLE(-1).value:
+                k32.CloseHandle(h)
+        except Exception:
+            pass
 
-    signal.signal(signal.SIGINT, _handle_sigint)
-    signal.signal(signal.SIGTERM, _handle_sigint)
+    server.service_stop_event = service_stop_event
+    if service_stop_event is not None:
+        def _watch_service_stop() -> None:
+            service_stop_event.wait()
+            _request_stop("SCM stop/shutdown control received")
+
+        threading.Thread(target=_watch_service_stop, name="t1-svc-stop-watch", daemon=True).start()
+    else:
+        def _handle_sigint(_signum: int, _frame: object) -> None:
+            _request_stop("Shutdown signal received")
+
+        signal.signal(signal.SIGINT, _handle_sigint)
+        signal.signal(signal.SIGTERM, _handle_sigint)
 
     try:
         server.serve_forever(single_session=args.once)
@@ -1813,8 +1972,151 @@ def main(argv: Optional[list[str]] = None) -> int:
         if ncm_link is not None:
             ncm_link.close()
 
+    return 1 if (t1_init_failed is not None and t1_init_failed.is_set()) else 0
+
+
+def run_windows_service(service_name: str = "T1TouchIDBridge") -> int:
+    """Hosts main() inside the Windows Service Control Manager (SCM)."""
+    SERVICE_WIN32_OWN_PROCESS = 0x00000010
+    SERVICE_STOPPED = 0x00000001
+    SERVICE_START_PENDING = 0x00000002
+    SERVICE_STOP_PENDING = 0x00000003
+    SERVICE_RUNNING = 0x00000004
+    SERVICE_ACCEPT_STOP = 0x00000001
+    SERVICE_ACCEPT_SHUTDOWN = 0x00000004
+    SERVICE_CONTROL_STOP = 0x00000001
+    SERVICE_CONTROL_INTERROGATE = 0x00000004
+    SERVICE_CONTROL_SHUTDOWN = 0x00000005
+
+    class SERVICE_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("dwServiceType", wintypes.DWORD),
+            ("dwCurrentState", wintypes.DWORD),
+            ("dwControlsAccepted", wintypes.DWORD),
+            ("dwWin32ExitCode", wintypes.DWORD),
+            ("dwServiceSpecificExitCode", wintypes.DWORD),
+            ("dwCheckPoint", wintypes.DWORD),
+            ("dwWaitHint", wintypes.DWORD),
+        ]
+
+    LPSERVICE_MAIN_FUNCTIONW = ctypes.WINFUNCTYPE(
+        None, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR)
+    )
+    LPHANDLER_FUNCTION_EX = ctypes.WINFUNCTYPE(
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID
+    )
+
+    class SERVICE_TABLE_ENTRYW(ctypes.Structure):
+        _fields_ = [
+            ("lpServiceName", wintypes.LPCWSTR),
+            ("lpServiceProc", LPSERVICE_MAIN_FUNCTIONW),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.RegisterServiceCtrlHandlerExW.argtypes = [
+        wintypes.LPCWSTR,
+        LPHANDLER_FUNCTION_EX,
+        wintypes.LPVOID,
+    ]
+    advapi32.RegisterServiceCtrlHandlerExW.restype = ctypes.c_void_p
+    advapi32.SetServiceStatus.argtypes = [ctypes.c_void_p, ctypes.POINTER(SERVICE_STATUS)]
+    advapi32.SetServiceStatus.restype = wintypes.BOOL
+    advapi32.StartServiceCtrlDispatcherW.argtypes = [ctypes.POINTER(SERVICE_TABLE_ENTRYW)]
+    advapi32.StartServiceCtrlDispatcherW.restype = wintypes.BOOL
+
+    status_handle_box: list[Optional[int]] = [None]
+    current_status = SERVICE_STATUS(
+        dwServiceType=SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState=SERVICE_START_PENDING,
+        dwControlsAccepted=0,
+        dwWin32ExitCode=0,
+        dwServiceSpecificExitCode=0,
+        dwCheckPoint=1,
+        dwWaitHint=20000,
+    )
+    status_lock = threading.Lock()
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+
+    def _report_status(
+        state: int,
+        controls: int = 0,
+        exit_code: int = 0,
+        checkpoint: int = 0,
+        wait_hint: int = 0,
+    ) -> None:
+        with status_lock:
+            current_status.dwCurrentState = state
+            current_status.dwControlsAccepted = controls
+            current_status.dwWin32ExitCode = exit_code
+            current_status.dwCheckPoint = checkpoint
+            current_status.dwWaitHint = wait_hint
+            h = status_handle_box[0]
+            if h:
+                advapi32.SetServiceStatus(ctypes.c_void_p(h), ctypes.byref(current_status))
+
+    def _ctrl_handler(
+        dw_control: int, _dw_event_type: int, _lp_event_data: int, _lp_context: int
+    ) -> int:
+        if dw_control in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
+            _report_status(SERVICE_STOP_PENDING, checkpoint=1, wait_hint=5000)
+            stop_event.set()
+            return 0
+        if dw_control == SERVICE_CONTROL_INTERROGATE:
+            with status_lock:
+                h = status_handle_box[0]
+                if h:
+                    advapi32.SetServiceStatus(ctypes.c_void_p(h), ctypes.byref(current_status))
+            return 0
+        return 120
+
+    ctrl_handler_cb = LPHANDLER_FUNCTION_EX(_ctrl_handler)
+
+    def _service_main(_argc: int, _argv: object) -> None:
+        h = advapi32.RegisterServiceCtrlHandlerExW(service_name, ctrl_handler_cb, None)
+        if not h:
+            return
+        status_handle_box[0] = h
+        _report_status(SERVICE_START_PENDING, checkpoint=1, wait_hint=20000)
+
+        exit_codes: list[int] = []
+
+        def _worker() -> None:
+            rc = main(service_ready_event=ready_event, service_stop_event=stop_event)
+            exit_codes.append(rc)
+
+        t = threading.Thread(target=_worker, name="t1-bridge-main", daemon=False)
+        t.start()
+
+        checkpoint = 2
+        deadline = time.monotonic() + 35.0
+        while t.is_alive() and not ready_event.is_set() and time.monotonic() < deadline:
+            ready_event.wait(timeout=1.0)
+            if not ready_event.is_set() and t.is_alive():
+                _report_status(SERVICE_START_PENDING, checkpoint=checkpoint, wait_hint=15000)
+                checkpoint += 1
+
+        if t.is_alive() and ready_event.is_set():
+            _report_status(
+                SERVICE_RUNNING,
+                controls=SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            )
+
+        t.join()
+        final_rc = exit_codes[0] if exit_codes else 1
+        _report_status(SERVICE_STOPPED, exit_code=final_rc)
+
+    service_main_cb = LPSERVICE_MAIN_FUNCTIONW(_service_main)
+    table = (SERVICE_TABLE_ENTRYW * 2)(
+        SERVICE_TABLE_ENTRYW(lpServiceName=service_name, lpServiceProc=service_main_cb),
+        SERVICE_TABLE_ENTRYW(lpServiceName=None, lpServiceProc=ctypes.cast(None, LPSERVICE_MAIN_FUNCTIONW)),
+    )
+    if not advapi32.StartServiceCtrlDispatcherW(table):
+        return ctypes.get_last_error() or 1
     return 0
 
 
 if __name__ == "__main__":
+    if "--service" in sys.argv[1:]:
+        sys.exit(run_windows_service())
     sys.exit(main())

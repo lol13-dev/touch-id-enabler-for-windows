@@ -17,3 +17,5 @@ deploy/package/
 *.cat
 *.cer
 *.bak
+
+*.bak*
