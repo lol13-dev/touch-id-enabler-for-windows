@@ -1,0 +1,13 @@
+; Touch ID Enabler for Windows Boot Camp (t1-touchid-bootcamp-bridge)
+; Phase 4: WBDI Adapter Module Definition File (driver_c17/t1_touchid_wbdi.def)
+;
+; Target Platform : Windows 10/11 x64 (WbioSrvc / Windows Biometric Framework)
+; Purpose         : Exports the three standard WBDI adapter discovery entry points
+;                   resolved by WbioSrvc via GetProcAddress.
+
+LIBRARY t1_touchid_wbdi
+
+EXPORTS
+    WbioQuerySensorInterface
+    WbioQueryEngineInterface
+    WbioQueryStorageInterface

@@ -1,0 +1,8 @@
+﻿# Touch ID enabler for Windows Boot Camp (touchid-enabler-bootcamp-bridge)
+# Target Runtime: Python 3.11+ (Windows x64)
+
+# Win32 Named Pipe server/client APIs (win32pipe, win32file, pywintypes, winerror)
+pywin32>=312; sys_platform == "win32"
+
+# Optional: Read-only USB descriptor enumeration for Apple T1 iBridge (0x05AC)
+pyusb>=1.3.1

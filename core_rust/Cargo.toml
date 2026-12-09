@@ -1,0 +1,42 @@
+[package]
+name = "t1_touchid_core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Memory-safe FFI framing, CRC-32, and constant-time HMAC-SHA256 verification core for the Touch ID WBDI driver bridge"
+license = "MIT"
+publish = false
+
+[lib]
+name = "t1_touchid_core"
+# Build staticlib (.lib) for C17 WDK/console linking and rlib for `cargo test`
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# IEEE 802.3 CRC-32 matching Python zlib.crc32
+crc32fast = "1.4.2"
+
+# Constant-time HMAC-SHA256 assertion verification (zero C runtime dependency)
+hmac = "0.12.1"
+sha2 = "0.10.8"
+subtle = "2.6.1"
+
+# Deterministic memory zeroization on Drop for biometric digests and tokens
+zeroize = { version = "1.8.1", features = ["derive"] }
+
+[build-dependencies]
+# Auto-generates C17-compatible include/rust_bridge.h at build time
+cbindgen = "0.27.0"
+
+[profile.dev]
+opt-level = 0
+debug = true
+overflow-checks = true
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = true
