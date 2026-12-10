@@ -1571,6 +1571,7 @@ class T1LiveBridgeServer(TouchIDSensorServer):
         self._last_mono_s: float = time.monotonic()
         self.reinit_callback: Optional[Any] = None
         self._cached_match_expires_mono: float = 0.0
+        self._cached_match_uses_left: int = 0
         self._cached_match_uid: int = 0
         self._cached_match_ident: bytes = b"\x00" * 16
 
@@ -1643,21 +1644,30 @@ class T1LiveBridgeServer(TouchIDSensorServer):
             return encode_packet(RSP_DEVICE_INFO, seq, STATUS_SUCCESS, rsp_payload)
 
         if cmd == CMD_CANCEL:
+            self._cached_match_expires_mono = 0.0
+            self._cached_match_uses_left = 0
             self.biometric_client.cancel_operation()
             return encode_packet(RSP_ACK, seq, STATUS_CANCELED, ACK_RSP_STRUCT.pack(seq, 0))
 
         if cmd == CMD_CAPTURE_SAMPLE:
             now_mono = time.monotonic()
-            if now_mono < self._cached_match_expires_mono and self._cached_match_ident != b"\x00" * 16:
+            if (
+                self._cached_match_uses_left > 0
+                and now_mono < self._cached_match_expires_mono
+                and self._cached_match_ident != b"\x00" * 16
+            ):
+                self._cached_match_uses_left -= 1
                 outcome = "matched"
                 matched_uid = self._cached_match_uid
                 ident = self._cached_match_ident
                 logging.info(
-                    "Reusing fresh Touch ID match within 2.0s window (seq=%d, uid=%d, ident=%s...)",
+                    "Reusing fresh Touch ID match within 2.0s window (seq=%d, uid=%d, ident=%s..., uses_left=%d)",
                     seq,
                     matched_uid,
                     ident.hex()[:12],
+                    self._cached_match_uses_left,
                 )
+                time.sleep(0.03)
             else:
                 logging.info("Waiting for live Touch ID finger touch on A1707 sensor (seq=%d)...", seq)
                 try:
@@ -1684,8 +1694,10 @@ class T1LiveBridgeServer(TouchIDSensorServer):
                     self._cached_match_uid = matched_uid
                     self._cached_match_ident = ident
                     self._cached_match_expires_mono = time.monotonic() + 2.0
+                    self._cached_match_uses_left = 6
                 else:
                     self._cached_match_expires_mono = 0.0
+                    self._cached_match_uses_left = 0
 
             if outcome == "matched":
                 digest = ENROLLED_FINGER_1_DIGEST
@@ -1995,6 +2007,7 @@ def main(
     def _teardown_live_t1_locked() -> None:
         nonlocal ncm_link, ipv6_stack, biometric_client, xart_server
         server._cached_match_expires_mono = 0.0
+        server._cached_match_uses_left = 0
         if t1_ready_event is not None:
             t1_ready_event.clear()
         server.biometric_client = None
