@@ -514,18 +514,19 @@ class WinUsbNcmLink:
         return frames
 
     def close(self) -> None:
-        if self.h_usb5:
-            self.api.winusb.WinUsb_Free(self.h_usb5)
-            self.h_usb5 = ctypes.c_void_p()
-        if self.h_dev5 is not None:
-            self.api.kernel32.CloseHandle(self.h_dev5)
-            self.h_dev5 = None
-        if self.h_usb4:
-            self.api.winusb.WinUsb_Free(self.h_usb4)
-            self.h_usb4 = ctypes.c_void_p()
-        if self.h_dev4 is not None:
-            self.api.kernel32.CloseHandle(self.h_dev4)
-            self.h_dev4 = None
+        with self.io_lock:
+            if self.h_usb5:
+                self.api.winusb.WinUsb_Free(self.h_usb5)
+                self.h_usb5 = ctypes.c_void_p()
+            if self.h_dev5 is not None:
+                self.api.kernel32.CloseHandle(self.h_dev5)
+                self.h_dev5 = None
+            if self.h_usb4:
+                self.api.winusb.WinUsb_Free(self.h_usb4)
+                self.h_usb4 = ctypes.c_void_p()
+            if self.h_dev4 is not None:
+                self.api.kernel32.CloseHandle(self.h_dev4)
+                self.h_dev4 = None
 
 
 # ------------------------------------------------------------------------------
@@ -797,15 +798,18 @@ class UserSpaceIpv6TcpStack:
                     conn.event.set()
 
     def _pump_loop(self) -> None:
+        err_backoff = 0.05
         while not self.stop_event.is_set():
             try:
                 frames = self.link.recv_eth_frames()
+                err_backoff = 0.05
                 for eth in frames:
                     self._handle_eth_frame(eth)
             except Exception as exc:
                 if not self.stop_event.is_set():
                     logging.debug("CDC-NCM pump notice: %s", exc)
-                    time.sleep(0.05)
+                    time.sleep(err_backoff)
+                    err_backoff = min(0.5, err_backoff * 2.0)
 
 
 # ------------------------------------------------------------------------------
@@ -899,8 +903,10 @@ class T1BiometricClient:
 
     def close(self) -> None:
         if self.conn is not None:
-            self.stack.close_tcp(self.conn)
-            self.conn = None
+            try:
+                self.stack.close_tcp(self.conn)
+            finally:
+                self.conn = None
 
     def _send_envelope(self, is_reply: bool, req_id: str, payload: list[Any]) -> None:
         assert self.conn is not None
@@ -1265,6 +1271,9 @@ class T1BiometricClient:
         if len(usr_raw) != 32:
             return
         vals = struct.unpack("<8i", usr_raw)
+        if vals[:4] == (1, 1, 1, 1) and vals[4:] == (1, 1, 1, 1):
+            logging.debug("User policy (0x2E) already active: req=%s eff=%s", vals[:4], vals[4:])
+            return
         logging.info("Restore user policy (0x2E) before: req=%s eff=%s", vals[:4], vals[4:])
         req_vals = tuple(v if v in (-1, 0, 1) else -1 for v in vals[:4])
         payload = struct.pack("<I4i", user_id, *req_vals) + auth
@@ -1557,13 +1566,41 @@ class T1LiveBridgeServer(TouchIDSensorServer):
         self.t1_ready_event = t1_ready_event
         self.t1_init_failed = t1_init_failed
         self._had_client: bool = False
+        self._reinit_lock = threading.Lock()
+        self._last_wall_s: float = time.time()
+        self._last_mono_s: float = time.monotonic()
+        self.reinit_callback: Optional[Any] = None
+        self._cached_match_expires_mono: float = 0.0
+        self._cached_match_uid: int = 0
+        self._cached_match_ident: bytes = b"\x00" * 16
+
+    def sync_wake_clocks(self) -> None:
+        self._last_wall_s = time.time()
+        self._last_mono_s = time.monotonic()
+
+    def _check_sleep_wake_and_recover(self, force: bool = False) -> None:
+        if self.reinit_callback is None:
+            return
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        drift = (now_wall - self._last_wall_s) - (now_mono - self._last_mono_s)
+        self.sync_wake_clocks()
+        if not force and drift < 4.0:
+            return
+        logging.info(
+            "Wake / USB reset recovery triggered (clock_drift=%.1fs, force=%s)...",
+            drift,
+            force,
+        )
+        self.reinit_callback()
 
     def handle_frame(self, frame: PacketFrame) -> bytes:
         self._had_client = True
+        self._check_sleep_wake_and_recover()
         if self.t1_ready_event is not None and not self.t1_ready_event.is_set():
             if frame.msg_type != CMD_PING:
                 logging.info(
-                    "Holding Named Pipe cmd=0x%04X while T1 hardware finishes cold-boot init...",
+                    "Holding Named Pipe cmd=0x%04X while T1 hardware finishes init/wake...",
                     frame.msg_type,
                 )
                 self.t1_ready_event.wait(timeout=20.0)
@@ -1610,18 +1647,45 @@ class T1LiveBridgeServer(TouchIDSensorServer):
             return encode_packet(RSP_ACK, seq, STATUS_CANCELED, ACK_RSP_STRUCT.pack(seq, 0))
 
         if cmd == CMD_CAPTURE_SAMPLE:
-            logging.info("Waiting for live Touch ID finger touch on A1707 sensor (seq=%d)...", seq)
-            try:
-                outcome, matched_uid, ident = self.biometric_client.match_once(
-                    user_id=self.biometric_user_id,
-                    timeout_s=self.capture_timeout_s,
-                    stop_event=getattr(self, "service_stop_event", None),
+            now_mono = time.monotonic()
+            if now_mono < self._cached_match_expires_mono and self._cached_match_ident != b"\x00" * 16:
+                outcome = "matched"
+                matched_uid = self._cached_match_uid
+                ident = self._cached_match_ident
+                logging.info(
+                    "Reusing fresh Touch ID match within 2.0s window (seq=%d, uid=%d, ident=%s...)",
+                    seq,
+                    matched_uid,
+                    ident.hex()[:12],
                 )
-            except Exception as exc:
-                logging.error("Live T1 match_once error: %s", exc)
-                return encode_packet(
-                    RSP_ERROR, seq, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(cmd, 0x04)
-                )
+            else:
+                logging.info("Waiting for live Touch ID finger touch on A1707 sensor (seq=%d)...", seq)
+                try:
+                    outcome, matched_uid, ident = self.biometric_client.match_once(
+                        user_id=self.biometric_user_id,
+                        timeout_s=self.capture_timeout_s,
+                        stop_event=getattr(self, "service_stop_event", None),
+                    )
+                except Exception as exc:
+                    logging.warning("Live T1 match_once error (%s); attempting S3 wake re-init...", exc)
+                    try:
+                        self._check_sleep_wake_and_recover(force=True)
+                        outcome, matched_uid, ident = self.biometric_client.match_once(
+                            user_id=self.biometric_user_id,
+                            timeout_s=self.capture_timeout_s,
+                            stop_event=getattr(self, "service_stop_event", None),
+                        )
+                    except Exception as exc2:
+                        logging.error("Live T1 match_once failed after wake recovery: %s", exc2)
+                        return encode_packet(
+                            RSP_ERROR, seq, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(cmd, 0x04)
+                        )
+                if outcome == "matched":
+                    self._cached_match_uid = matched_uid
+                    self._cached_match_ident = ident
+                    self._cached_match_expires_mono = time.monotonic() + 2.0
+                else:
+                    self._cached_match_expires_mono = 0.0
 
             if outcome == "matched":
                 digest = ENROLLED_FINGER_1_DIGEST
@@ -1873,6 +1937,142 @@ def main(
         verbose=args.verbose,
     )
 
+    def _signal_scm_ready() -> None:
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.OpenEventW.restype = wintypes.HANDLE
+            k32.SetEvent.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h_ev = k32.OpenEventW(0x0002, False, "Global\\T1TouchIDBridgeReady")
+            if h_ev:
+                k32.SetEvent(h_ev)
+                k32.CloseHandle(h_ev)
+                logging.info("Signaled Global\\T1TouchIDBridgeReady to Windows SCM.")
+        except Exception as exc:
+            logging.debug("Global\\T1TouchIDBridgeReady signal skipped: %s", exc)
+
+    def _probe_live_winusb_ready() -> bool:
+        k32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        invalid_handle = ctypes.c_void_p(-1).value
+        for mi in (4, 5, 7):
+            paths = find_winusb_interface_paths(APPLE_VID, IBRIDGE_T1_PID, mi)
+            if not paths:
+                return False
+            opened = False
+            for p_str in paths:
+                h = k32.CreateFileW(p_str, 0xC0000000, 3, None, 3, 0x40000000, None)
+                if h and h != invalid_handle:
+                    k32.CloseHandle(h)
+                    opened = True
+                    break
+            if not opened:
+                return False
+        return True
+
+    def _wait_for_t1_usb_interfaces(timeout_s: float = 15.0) -> bool:
+        import subprocess
+        time.sleep(1.5)
+        deadline = time.monotonic() + timeout_s
+        rescanned = False
+        while time.monotonic() < deadline:
+            if _probe_live_winusb_ready():
+                return True
+            if not rescanned and (deadline - time.monotonic()) <= (timeout_s - 2.5):
+                rescanned = True
+                logging.info("T1 MI_04/MI_05/MI_07 not present yet after wake; running pnputil /scan-devices...")
+                try:
+                    subprocess.run(["pnputil", "/scan-devices"], capture_output=True, timeout=8)
+                except Exception as scan_exc:
+                    logging.debug("pnputil /scan-devices notice: %s", scan_exc)
+            time.sleep(0.35)
+        logging.warning("Timed out waiting %.1fs for live T1 MI_04/MI_05/MI_07 interfaces after wake (CM_PROB_PHANTOM).", timeout_s)
+        return False
+
+    def _teardown_live_t1_locked() -> None:
+        nonlocal ncm_link, ipv6_stack, biometric_client, xart_server
+        server._cached_match_expires_mono = 0.0
+        if t1_ready_event is not None:
+            t1_ready_event.clear()
+        server.biometric_client = None
+        for obj, method in (
+            (biometric_client, "close"),
+            (ipv6_stack, "stop"),
+        ):
+            if obj is not None:
+                try:
+                    getattr(obj, method)()
+                except Exception:
+                    pass
+        if xart_server is not None:
+            xart_server.stop_event.set()
+        if ncm_link is not None:
+            try:
+                ncm_link.close()
+            except Exception:
+                pass
+        ncm_link = None
+        ipv6_stack = None
+        biometric_client = None
+        xart_server = None
+
+    def _reinit_live_t1() -> None:
+        with server._reinit_lock:
+            _teardown_live_t1_locked()
+            if not _wait_for_t1_usb_interfaces(timeout_s=15.0):
+                if t1_init_failed is not None:
+                    t1_init_failed.set()
+                raise RuntimeError("T1 USB device dropped to CM_PROB_PHANTOM after S3 sleep; Windows Restart required.")
+            if t1_init_failed is not None:
+                t1_init_failed.clear()
+            _init_live_t1()
+            server.biometric_client = biometric_client
+            server.sync_wake_clocks()
+            if t1_ready_event is not None:
+                t1_ready_event.set()
+
+    def _power_event_watcher() -> None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD]
+        k32.WaitForMultipleObjects.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        h_susp = k32.CreateEventW(None, False, False, "Global\\T1TouchIDBridgeSuspend")
+        h_resm = k32.CreateEventW(None, False, False, "Global\\T1TouchIDBridgeResume")
+        if not h_susp or not h_resm:
+            return
+
+        handles = (wintypes.HANDLE * 2)(h_susp, h_resm)
+        last_resume_mono = 0.0
+        try:
+            while getattr(server, "running", True):
+                rc = k32.WaitForMultipleObjects(2, handles, False, 1000)
+                if rc == 0:
+                    logging.info("SCM PBT_APMSUSPEND received; releasing T1 WinUSB handles cleanly before S3 sleep...")
+                    with server._reinit_lock:
+                        _teardown_live_t1_locked()
+                elif rc == 1:
+                    now_m = time.monotonic()
+                    if (now_m - last_resume_mono) < 3.0:
+                        continue
+                    logging.info("SCM PBT_APMRESUME received; re-initializing T1 Touch ID hardware after S3 wake...")
+                    try:
+                        _reinit_live_t1()
+                        last_resume_mono = time.monotonic()
+                        logging.info("T1 Touch ID hardware re-initialized and ready after S3 wake.")
+                    except Exception as exc:
+                        logging.error("Proactive S3 wake recovery failed: %s", exc)
+        finally:
+            k32.CloseHandle(h_susp)
+            k32.CloseHandle(h_resm)
+
+    server.reinit_callback = _reinit_live_t1
+
     if t1_ready_event is not None and t1_init_failed is not None:
         def _bg_init() -> None:
             max_attempts = 6 if args.service else 1
@@ -1880,7 +2080,10 @@ def main(
                 try:
                     _init_live_t1()
                     server.biometric_client = biometric_client
+                    server.sync_wake_clocks()
                     t1_ready_event.set()
+                    _signal_scm_ready()
+                    threading.Thread(target=_power_event_watcher, name="t1-power-watcher", daemon=True).start()
                     if service_ready_event is not None:
                         time.sleep(0.15)
                         service_ready_event.set()
