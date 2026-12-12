@@ -41,6 +41,7 @@ from sensor_server import (
     APPLE_VID,
     CAPTURE_RSP_STRUCT,
     CMD_CANCEL,
+    CMD_CLEAR_IDENTITIES,
     CMD_CAPTURE_SAMPLE,
     CMD_GET_DEVICE_INFO,
     CMD_PING,
@@ -69,6 +70,9 @@ from sensor_server import (
     compute_assertion_token,
     encode_packet,
 )
+
+SIM_MODE_ENROLL: int = 5
+CAPTURE_REQ_STRUCT = struct.Struct("<I")
 
 # ------------------------------------------------------------------------------
 # Paths & Hardware / Protocol Constants (Apple T1 iBridge1,1 on MacBookPro14,3)
@@ -134,6 +138,7 @@ BIOMETRIC_CMD_HEADER = struct.Struct("<HHHH")
 CMD_BK_START_ENROLLMENT: int = 0x03
 CMD_BK_START_MATCH: int = 0x04
 CMD_BK_CANCEL_OPERATION: int = 0x0C
+CMD_BK_REMOVE_IDENTITY: int = 0x0D
 CMD_BK_CONTINUE_ENROLLMENT: int = 0x0E
 CMD_BK_GET_CALIBRATION_STATUS: int = 0x1D
 CMD_BK_LOAD_CALIBRATION: int = 0x20
@@ -879,6 +884,9 @@ class MesaServiceEvent:
     continuous_time_delta: int
 
 
+T1_MAX_ENROLLED_FINGERS = 10
+
+
 class T1BiometricClient:
     """Live BridgeXPC RPC client for Apple T1 bkremoted (port 52032)."""
 
@@ -1083,7 +1091,7 @@ class T1BiometricClient:
         except Exception as exc:
             logging.debug("Cancel operation returned: %s", exc)
 
-    def match_once(self, user_id: int = 501, timeout_s: float = 120.0, stop_event: Optional[threading.Event] = None) -> tuple[str, int, bytes]:
+    def match_once(self, user_id: int = 501, timeout_s: float = 120.0, stop_event: Optional[threading.Event] = None, cancel_event: Optional[threading.Event] = None) -> tuple[str, int, bytes]:
         from contextlib import ExitStack
         keybag_path = pathlib.Path(__file__).resolve().parent.parent / "t1_state" / "keybag.state"
         with self._lock, ExitStack() as stack:
@@ -1093,6 +1101,12 @@ class T1BiometricClient:
             pre_states = self._read_catacomb_states()
             pre_ids = self._list_identities_unlocked(user_id)
             if not pre_ids:
+                map_path = pathlib.Path(__file__).resolve().parent.parent / "t1_state" / "finger_map.json"
+                with _FINGER_MAP_LOCK:
+                    known_entries = _load_finger_map_unlocked(map_path)
+                if not known_entries:
+                    logging.info("T1 Mesa has 0 enrolled identities (0x3C=%s); returning no_identities for WinBioLocateSensor.", pre_states)
+                    return "no_identities", 0, b"\x00" * 16
                 raise RuntimeError(f"No live Mesa identities loaded for uid={user_id} before START_MATCH (0x3C={pre_states})")
             sks_raw = self.perform_biometric_command(0x27, body=struct.pack("<I", user_id), response_capacity=4)
             sks_val = struct.unpack("<I", sks_raw)[0] if len(sks_raw) == 4 else -1
@@ -1105,14 +1119,16 @@ class T1BiometricClient:
             deadline = time.monotonic() + timeout_s
             try:
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return "canceled", 0, b"\x00" * 16
                     if stop_event is not None and stop_event.is_set():
-                        return "timeout", 0, b"\x00" * 16
+                        return "canceled", 0, b"\x00" * 16
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return "timeout", 0, b"\x00" * 16
-                    msg = self.wait_for_mesa_message(timeout_s=remaining)
+                    msg = self.wait_for_mesa_message(timeout_s=min(0.15, remaining))
                     if msg is None:
-                        return "timeout", 0, b"\x00" * 16
+                        continue
                     status, _msg_type, _in_val, payload = msg
                     extra = f" hex={payload[:24].hex()}" if status != MESA_ENROLLMENT_STATUS and payload else ""
                     logging.debug(
@@ -1215,6 +1231,18 @@ class T1BiometricClient:
         return out
 
     def _prepare_and_ensure_secure_user(self, user_id: int) -> list[tuple[int, bytes]]:
+        # Guard: if user catacomb is already securely loaded with >=1 enrolled identity,
+        # do NOT issue 0x31(user_id) or 0x48 so existing enrolled fingers are preserved.
+        pre_states = self._read_catacomb_states()
+        pre_ids = self._list_identities_unlocked(user_id)
+        if self._catacomb_is_secure(pre_states, user_id) and len(pre_ids) > 0:
+            logging.info(
+                "User %d catacomb already securely loaded (%d existing identities, 0x3C=%s); skipping 0x31/0x48 to preserve enrolled fingers",
+                user_id,
+                len(pre_ids),
+                pre_states,
+            )
+            return pre_ids
         # Exact prepare_user + guarded rebind_empty_user sequence (enrollment_transaction.rs)
         self.perform_biometric_command(0x31, body=struct.pack("<I", user_id), response_capacity=0)
         states = self._read_catacomb_states()
@@ -1373,12 +1401,34 @@ class T1BiometricClient:
 
                 return restored
 
-    def enroll_finger(self, user_id: int = 501, timeout_s: float = 45.0) -> Optional[bytes]:
+    def enroll_finger(self, user_id: int = 501, timeout_s: float = 45.0, stop_event: Optional[threading.Event] = None, cancel_event: Optional[threading.Event] = None) -> Optional[bytes]:
         state_dir = pathlib.Path(__file__).resolve().parent.parent / "t1_state"
         with self._lock:
             publish_keybag_first_unlock(state_dir / "keybag.state")
             with T1SepKeybagAcmLease(state_dir / "keybag.state", for_enrollment=True) as cred:
-                self._prepare_and_ensure_secure_user(user_id)
+                existing_ids = self._prepare_and_ensure_secure_user(user_id)
+                if len(existing_ids) >= T1_MAX_ENROLLED_FINGERS:
+                    logging.warning(
+                        "T1 Mesa already has %d/%d enrolled fingers (uid=%d); refusing additional enrollment.",
+                        len(existing_ids),
+                        T1_MAX_ENROLLED_FINGERS,
+                        user_id,
+                    )
+                    return None
+                if existing_ids:
+                    import shutil as _shutil
+                    ts_tag = time.strftime("%Y%m%d_%H%M%S")
+                    bk_dir = state_dir.parent / f"t1_state_backup_{ts_tag}"
+                    bk_dir.mkdir(parents=True, exist_ok=True)
+                    for fname in ("catacomb_501.bin", "catacomb_master.bin", "finger_map.json", "keybag.state"):
+                        src_f = state_dir / fname
+                        if src_f.is_file():
+                            _shutil.copy2(src_f, bk_dir / fname)
+                    xart_src = state_dir.parent / "fdr_backup" / "record.xart"
+                    if xart_src.is_file():
+                        _shutil.copy2(xart_src, bk_dir / "record.xart")
+                    logging.info("Backed up existing %d-finger state to %s", len(existing_ids), bk_dir)
+                logging.info("Starting Touch ID enrollment for finger #%d (uid=%d)...", len(existing_ids) + 1, user_id)
                 self._enable_policies_with_cred(user_id, cred)
 
                 descriptor = struct.pack("<II", 0, user_id) + encode_bk_authorization(cred)
@@ -1386,12 +1436,22 @@ class T1BiometricClient:
                     CMD_BK_START_ENROLLMENT, value=1, body=descriptor, response_capacity=0
                 )
                 completed = False
+                deadline = time.monotonic() + timeout_s
                 try:
                     while True:
-                        msg = self.wait_for_mesa_message(timeout_s=timeout_s)
-                        if msg is None:
+                        if cancel_event is not None and cancel_event.is_set():
+                            logging.info("Touch ID enrollment canceled via cancel_event")
+                            return None
+                        if stop_event is not None and stop_event.is_set():
+                            logging.info("Touch ID enrollment stopped via stop_event")
+                            return None
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
                             logging.warning("Enrollment timed out waiting for finger taps")
                             return None
+                        msg = self.wait_for_mesa_message(timeout_s=min(0.15, remaining))
+                        if msg is None:
+                            continue
                         status, _msg_type, in_val, payload = msg
                         if status == MESA_ENROLLMENT_STATUS:
                             logging.info("Touch ID enrollment progress: step/code=0x%X (%d)", in_val, in_val)
@@ -1408,17 +1468,260 @@ class T1BiometricClient:
                             )
                             fresh = self._list_identities_unlocked(user_id)
                             logging.info("Verified fresh identities after completion: count=%d", len(fresh))
+                            already_existed = any(ex_ident == ident for _, ex_ident in existing_ids)
+                            if existing_ids and len(fresh) < len(existing_ids):
+                                raise RuntimeError(
+                                    f"Refusing to overwrite catacombs: expected >= {len(existing_ids)} identities, got {len(fresh)}"
+                                )
                             completed = True
-                            self._save_catacombs(user_id, state_dir)
+                            if not already_existed:
+                                self._save_catacombs(user_id, state_dir)
+                            else:
+                                logging.info(
+                                    "Touch ID enrollment returned already-enrolled identity %s...; forwarding to Windows Hello duplicate check",
+                                    ident.hex()[:12],
+                                )
+                            sync_finger_map(fresh, map_path=state_dir / "finger_map.json")
                             return ident
                 finally:
                     if not completed:
                         self.cancel_operation()
 
+    def remove_finger(self, selector: str, user_id: int = 501) -> bytes:
+        """Removes one enrolled T1 Mesa identity (by finger_id 1..3 or UUID prefix) via BiometricKit 0x0D."""
+        state_dir = pathlib.Path(__file__).resolve().parent.parent / "t1_state"
+        map_path = state_dir / "finger_map.json"
+        self.restore_catacombs(user_id=user_id)
+
+        with self._lock:
+            existing_ids = self._list_identities_unlocked(user_id)
+            if not existing_ids:
+                raise RuntimeError(f"No enrolled Touch ID identities found on T1 for uid={user_id}")
+
+            with _FINGER_MAP_LOCK:
+                entries = _load_finger_map_unlocked(map_path)
+
+            sel = selector.strip().lower()
+            target_ident: Optional[bytes] = None
+            target_fid: Optional[int] = None
+
+            if sel.isdigit():
+                wanted_fid = int(sel)
+                for _uid, ident in existing_ids:
+                    info = entries.get(ident.hex().lower())
+                    if info is not None and info.get("finger_id") == wanted_fid:
+                        target_ident = ident
+                        target_fid = wanted_fid
+                        break
+                if target_ident is None and 1 <= wanted_fid <= len(existing_ids):
+                    target_ident = existing_ids[wanted_fid - 1][1]
+                    target_fid = wanted_fid
+            else:
+                matches = [
+                    ident for _uid, ident in existing_ids
+                    if ident.hex().lower() == sel or ident.hex().lower().startswith(sel)
+                ]
+                if len(matches) > 1:
+                    raise ValueError(f"Ambiguous UUID prefix '{selector}' matched {len(matches)} identities")
+                if len(matches) == 1:
+                    target_ident = matches[0]
+                    info = entries.get(target_ident.hex().lower())
+                    target_fid = info.get("finger_id") if info else None
+
+            if target_ident is None:
+                avail = [
+                    f"finger_id={entries.get(ident.hex().lower(), {}).get('finger_id', '?')}:{ident.hex()}"
+                    for _uid, ident in existing_ids
+                ]
+                raise ValueError(f"No T1 identity matched '{selector}'. Available: {', '.join(avail)}")
+
+            import shutil as _shutil
+            ts_tag = time.strftime("%Y%m%d_%H%M%S")
+            bk_dir = state_dir.parent / f"t1_state_backup_rm_{ts_tag}"
+            bk_dir.mkdir(parents=True, exist_ok=True)
+            for fname in ("catacomb_501.bin", "catacomb_master.bin", "finger_map.json", "keybag.state"):
+                src_f = state_dir / fname
+                if src_f.is_file():
+                    _shutil.copy2(src_f, bk_dir / fname)
+            xart_src = state_dir.parent / "fdr_backup" / "record.xart"
+            if xart_src.is_file():
+                _shutil.copy2(xart_src, bk_dir / "record.xart")
+            logging.info("Backed up pre-removal state to %s", bk_dir)
+
+            publish_keybag_first_unlock(state_dir / "keybag.state")
+            with T1SepKeybagAcmLease(state_dir / "keybag.state", for_enrollment=True) as cred:
+                self._enable_policies_with_cred(user_id, cred)
+                base_payload = struct.pack("<i16s", user_id, target_ident)
+                try:
+                    self.perform_biometric_command(
+                        CMD_BK_REMOVE_IDENTITY, body=base_payload, response_capacity=0
+                    )
+                except Exception as first_exc:
+                    logging.debug("0x0D without ACM auth returned %s; retrying with ACM auth...", first_exc)
+                    self.perform_biometric_command(
+                        CMD_BK_REMOVE_IDENTITY,
+                        body=base_payload + encode_bk_authorization(cred),
+                        response_capacity=0,
+                    )
+
+            remaining = self._list_identities_unlocked(user_id)
+            if any(ident == target_ident for _uid, ident in remaining):
+                raise RuntimeError(f"T1 Secure Enclave still reports {target_ident.hex()} after 0x0D removal")
+
+            self._save_catacombs(user_id, state_dir)
+
+            with _FINGER_MAP_LOCK:
+                updated_entries = _load_finger_map_unlocked(map_path)
+                updated_entries.pop(target_ident.hex().lower(), None)
+                _save_finger_map_unlocked(map_path, updated_entries)
+            sync_finger_map(remaining, map_path=map_path)
+
+            logging.info(
+                "Removed T1 Touch ID slot (finger_id=%s, ident=%s); %d identity(ies) remaining.",
+                target_fid if target_fid is not None else "?",
+                target_ident.hex(),
+                len(remaining),
+            )
+            return target_ident
+
+    def clear_all_identities(self, user_id: int = 501) -> int:
+        state_dir = pathlib.Path(__file__).resolve().parent.parent / "t1_state"
+        map_path = state_dir / "finger_map.json"
+        self.restore_catacombs(user_id=user_id)
+
+        with self._lock:
+            existing_ids = self._list_identities_unlocked(user_id)
+            if not existing_ids:
+                with _FINGER_MAP_LOCK:
+                    _save_finger_map_unlocked(map_path, {})
+                logging.info("T1 Secure Enclave already has 0 identities for uid=%d", user_id)
+                return 0
+
+            import shutil as _shutil
+            ts_tag = time.strftime("%Y%m%d_%H%M%S")
+            bk_dir = state_dir.parent / f"t1_state_backup_clear_{ts_tag}"
+            bk_dir.mkdir(parents=True, exist_ok=True)
+            for fname in ("catacomb_501.bin", "catacomb_master.bin", "finger_map.json", "keybag.state"):
+                src_f = state_dir / fname
+                if src_f.is_file():
+                    _shutil.copy2(src_f, bk_dir / fname)
+            xart_src = state_dir.parent / "fdr_backup" / "record.xart"
+            if xart_src.is_file():
+                _shutil.copy2(xart_src, bk_dir / "record.xart")
+            logging.info("Backed up pre-clear T1 state to %s", bk_dir)
+
+            publish_keybag_first_unlock(state_dir / "keybag.state")
+            removed = 0
+            with T1SepKeybagAcmLease(state_dir / "keybag.state", for_enrollment=True) as cred:
+                self._enable_policies_with_cred(user_id, cred)
+                for _uid, target_ident in existing_ids:
+                    base_payload = struct.pack("<i16s", user_id, target_ident)
+                    try:
+                        self.perform_biometric_command(
+                            CMD_BK_REMOVE_IDENTITY, body=base_payload, response_capacity=0
+                        )
+                    except Exception as first_exc:
+                        logging.debug("0x0D without ACM auth returned %s; retrying with ACM auth...", first_exc)
+                        self.perform_biometric_command(
+                            CMD_BK_REMOVE_IDENTITY,
+                            body=base_payload + encode_bk_authorization(cred),
+                            response_capacity=0,
+                        )
+                    removed += 1
+
+            remaining = self._list_identities_unlocked(user_id)
+            self._save_catacombs(user_id, state_dir)
+
+            with _FINGER_MAP_LOCK:
+                _save_finger_map_unlocked(map_path, {})
+            if remaining:
+                sync_finger_map(remaining, map_path=map_path)
+
+            logging.info(
+                "Cleared %d T1 Touch ID identity(ies) via 0x0D; %d remaining.",
+                removed,
+                len(remaining),
+            )
+            return removed
+
 
 # ------------------------------------------------------------------------------
 # Inbound xART Storage Service Listener (Host Port 61500)
 # ------------------------------------------------------------------------------
+
+
+# ------------------------------------------------------------------------------
+# Multi-Finger Persistent Map (T1 16-byte ident UUID -> finger_id 1..20 + SHA256)
+# ------------------------------------------------------------------------------
+
+DEFAULT_FINGER_MAP_PATH = (
+    pathlib.Path(__file__).resolve().parent.parent / "t1_state" / "finger_map.json"
+)
+_FINGER_MAP_LOCK = threading.Lock()
+
+
+def _load_finger_map_unlocked(map_path: pathlib.Path) -> dict[str, dict[str, int]]:
+    if not map_path.is_file():
+        return {}
+    try:
+        raw = json.loads(map_path.read_text(encoding="utf-8"))
+        entries = raw.get("entries", {})
+        if isinstance(entries, dict):
+            return {
+                str(k).lower(): {
+                    "finger_id": int(v["finger_id"]),
+                    "uid": int(v.get("uid", 501)),
+                }
+                for k, v in entries.items()
+                if isinstance(v, dict) and 1 <= int(v.get("finger_id", 0)) <= 20
+            }
+    except Exception as exc:
+        logging.warning("Could not parse %s (%s); rebuilding finger map", map_path.name, exc)
+    return {}
+
+
+def _save_finger_map_unlocked(map_path: pathlib.Path, entries: dict[str, dict[str, int]]) -> None:
+    map_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = map_path.with_suffix(".json.tmp")
+    payload = {"version": 1, "entries": entries}
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, map_path)
+
+
+def resolve_finger_id_and_digest(
+    uid: int,
+    ident: bytes,
+    map_path: pathlib.Path = DEFAULT_FINGER_MAP_PATH,
+) -> tuple[int, bytes]:
+    ident_hex = ident.hex().lower()
+    with _FINGER_MAP_LOCK:
+        entries = _load_finger_map_unlocked(map_path)
+        if ident_hex in entries:
+            finger_id = entries[ident_hex]["finger_id"]
+        else:
+            used_ids = {v["finger_id"] for v in entries.values()}
+            finger_id = next((fid for fid in range(1, 21) if fid not in used_ids), 1)
+            entries[ident_hex] = {"finger_id": finger_id, "uid": int(uid)}
+            _save_finger_map_unlocked(map_path, entries)
+            logging.info(
+                "Registered T1 finger UUID %s... -> finger_id=%d (uid=%d)",
+                ident_hex[:12],
+                finger_id,
+                uid,
+            )
+    if finger_id == 1:
+        return 1, ENROLLED_FINGER_1_DIGEST
+    return finger_id, hashlib.sha256(b"A1707-T1-MESA-FINGER-" + ident).digest()
+
+
+def sync_finger_map(
+    identities: list[tuple[int, bytes]],
+    map_path: pathlib.Path = DEFAULT_FINGER_MAP_PATH,
+) -> None:
+    for uid, ident in identities:
+        if len(ident) == 16 and ident != b"\x00" * 16:
+            resolve_finger_id_and_digest(uid, ident, map_path=map_path)
+
 
 class XartStorageServer(threading.Thread):
     """
@@ -1643,13 +1946,180 @@ class T1LiveBridgeServer(TouchIDSensorServer):
             )
             return encode_packet(RSP_DEVICE_INFO, seq, STATUS_SUCCESS, rsp_payload)
 
+        cancel_lock = self.__dict__.setdefault("_cancel_state_lock", threading.Lock())
+        cancel_evt = self.__dict__.setdefault("_capture_cancel_event", threading.Event())
+        self.__dict__.setdefault("_capture_in_flight", False)
+        self.__dict__.setdefault("_recent_enroll_ident", b"\x00" * 16)
+        self.__dict__.setdefault("_recent_enroll_expires_mono", 0.0)
+        self.__dict__.setdefault("_recent_enroll_uses_left", 0)
+
         if cmd == CMD_CANCEL:
-            self._cached_match_expires_mono = 0.0
-            self._cached_match_uses_left = 0
-            self.biometric_client.cancel_operation()
+            with cancel_lock:
+                self._cached_match_expires_mono = 0.0
+                self._cached_match_uses_left = 0
+                self._recent_enroll_expires_mono = 0.0
+                self._recent_enroll_uses_left = 0
+                if self._capture_in_flight:
+                    cancel_evt.set()
+            if self.biometric_client._lock.acquire(blocking=False):
+                try:
+                    self.biometric_client.cancel_operation()
+                finally:
+                    self.biometric_client._lock.release()
+            logging.info("CMD_CANCEL (seq=%d): signaled active capture abort", seq)
             return encode_packet(RSP_ACK, seq, STATUS_CANCELED, ACK_RSP_STRUCT.pack(seq, 0))
 
+        if cmd == CMD_CLEAR_IDENTITIES:
+            with cancel_lock:
+                self._cached_match_expires_mono = 0.0
+                self._cached_match_uses_left = 0
+                self._recent_enroll_expires_mono = 0.0
+                self._recent_enroll_uses_left = 0
+                if self._capture_in_flight:
+                    cancel_evt.set()
+            logging.info("CMD_CLEAR_IDENTITIES (seq=%d): clearing all T1 Secure Enclave identities...", seq)
+            try:
+                removed_count = self.biometric_client.clear_all_identities(user_id=getattr(self, "biometric_user_id", 501))
+            except Exception as exc:
+                logging.error("CMD_CLEAR_IDENTITIES failed: %s", exc)
+                return encode_packet(
+                    RSP_ERROR, seq, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(cmd, 0x06)
+                )
+            logging.info("CMD_CLEAR_IDENTITIES (seq=%d): cleared %d T1 identity(ies)", seq, removed_count)
+            return encode_packet(RSP_ACK, seq, STATUS_SUCCESS, ACK_RSP_STRUCT.pack(seq, removed_count))
+
         if cmd == CMD_CAPTURE_SAMPLE:
+            requested_mode = self.default_sim_mode
+            if len(frame.payload) == CAPTURE_REQ_STRUCT.size:
+                (req_val,) = CAPTURE_REQ_STRUCT.unpack(frame.payload)
+                if req_val != 0:
+                    requested_mode = req_val
+
+            if requested_mode == SIM_MODE_ENROLL:
+                self._cached_match_expires_mono = 0.0
+                self._cached_match_uses_left = 0
+                now_enroll_mono = time.monotonic()
+                if (
+                    self._recent_enroll_uses_left > 0
+                    and now_enroll_mono < self._recent_enroll_expires_mono
+                    and len(self._recent_enroll_ident) == 16
+                    and self._recent_enroll_ident != b"\x00" * 16
+                ):
+                    self._recent_enroll_uses_left -= 1
+                    reused_ident = self._recent_enroll_ident
+                    finger_id, digest = resolve_finger_id_and_digest(self.biometric_user_id, reused_ident)
+                    token = compute_assertion_token(seq, finger_id, digest)
+                    self.last_issued_seq_id = seq
+                    self.last_issued_token = token
+                    logging.info(
+                        "Reusing just-completed T1 enrollment within 2.5s window (seq=%d, uid=%d, finger_id=%d, ident=%s..., uses_left=%d)",
+                        seq,
+                        self.biometric_user_id,
+                        finger_id,
+                        reused_ident.hex()[:12],
+                        self._recent_enroll_uses_left,
+                    )
+                    time.sleep(0.05)
+                    payload = CAPTURE_RSP_STRUCT.pack(
+                        finger_id,
+                        98,
+                        0,
+                        FLAG_ENCLAVE_SIGNED,
+                        digest,
+                        token,
+                    )
+                    return encode_packet(RSP_CAPTURE_RESULT, seq, STATUS_SUCCESS, payload)
+                logging.info(
+                    "Starting live T1 Touch ID enrollment on A1707 sensor (seq=%d, uid=%d) — place and lift finger ~6-8 times...",
+                    seq,
+                    self.biometric_user_id,
+                )
+                with cancel_lock:
+                    cancel_evt.clear()
+                    self._capture_in_flight = True
+                enrolled_ident: Optional[bytes] = None
+                try:
+                    try:
+                        existing_t1_ids = self.biometric_client.restore_catacombs(
+                            user_id=self.biometric_user_id
+                        )
+                        if len(existing_t1_ids) >= 3:
+                            logging.info(
+                                "T1 Secure Enclave already has %d/3 fingers enrolled; touch your enrolled finger on the sensor to link it to Windows Hello (seq=%d, uid=%d)...",
+                                len(existing_t1_ids),
+                                seq,
+                                self.biometric_user_id,
+                            )
+                            outcome, _m_uid, m_ident = self.biometric_client.match_once(
+                                user_id=self.biometric_user_id,
+                                timeout_s=max(self.capture_timeout_s, 30.0),
+                                stop_event=getattr(self, "service_stop_event", None),
+                            )
+                            if outcome == "matched" and len(m_ident) == 16:
+                                enrolled_ident = m_ident
+                        else:
+                            enrolled_ident = self.biometric_client.enroll_finger(
+                                user_id=self.biometric_user_id,
+                                timeout_s=max(self.capture_timeout_s, 60.0),
+                                stop_event=getattr(self, "service_stop_event", None),
+                                cancel_event=cancel_evt,
+                            )
+                    except Exception as exc:
+                        if cancel_evt.is_set():
+                            enrolled_ident = None
+                        else:
+                            logging.error("Live T1 enroll_finger error: %s", exc)
+                            return encode_packet(
+                                RSP_ERROR, seq, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(cmd, 0x05)
+                            )
+                finally:
+                    with cancel_lock:
+                        self._capture_in_flight = False
+
+                if cancel_evt.is_set() or (
+                    getattr(self, "service_stop_event", None) is not None
+                    and self.service_stop_event.is_set()
+                ):
+                    logging.info("Live Touch ID enrollment canceled (seq=%d)", seq)
+                    return encode_packet(RSP_CAPTURE_RESULT, seq, STATUS_CANCELED, b"")
+
+                if enrolled_ident is None or len(enrolled_ident) != 16:
+                    logging.info("Live Touch ID enrollment timed out or returned no identity (seq=%d)", seq)
+                    payload = CAPTURE_RSP_STRUCT.pack(0, 0, 0, 0, b"\x00" * 32, b"\x00" * 32)
+                    return encode_packet(RSP_CAPTURE_RESULT, seq, STATUS_TIMEOUT, payload)
+
+                finger_id, digest = resolve_finger_id_and_digest(self.biometric_user_id, enrolled_ident)
+                logging.info(
+                    "Enrolled T1 identity resolved to slot %d/%d (uid=%d, ident=%s...)",
+                    finger_id,
+                    T1_MAX_ENROLLED_FINGERS,
+                    self.biometric_user_id,
+                    enrolled_ident.hex()[:12],
+                )
+                token = compute_assertion_token(seq, finger_id, digest)
+                self.last_issued_seq_id = seq
+                self.last_issued_token = token
+                logging.info(
+                    "LIVE TOUCH ID ENROLLED (uid=%d, finger_id=%d, ident=%s...)",
+                    self.biometric_user_id,
+                    finger_id,
+                    enrolled_ident.hex()[:12],
+                )
+                self._recent_enroll_ident = enrolled_ident
+                self._recent_enroll_expires_mono = time.monotonic() + 2.5
+                self._recent_enroll_uses_left = 1
+                payload = CAPTURE_RSP_STRUCT.pack(
+                    finger_id,
+                    98,
+                    0,
+                    FLAG_ENCLAVE_SIGNED,
+                    digest,
+                    token,
+                )
+                return encode_packet(RSP_CAPTURE_RESULT, seq, STATUS_SUCCESS, payload)
+
+            self._recent_enroll_expires_mono = 0.0
+            self._recent_enroll_uses_left = 0
             now_mono = time.monotonic()
             if (
                 self._cached_match_uses_left > 0
@@ -1670,26 +2140,38 @@ class T1LiveBridgeServer(TouchIDSensorServer):
                 time.sleep(0.03)
             else:
                 logging.info("Waiting for live Touch ID finger touch on A1707 sensor (seq=%d)...", seq)
+                with cancel_lock:
+                    cancel_evt.clear()
+                    self._capture_in_flight = True
                 try:
-                    outcome, matched_uid, ident = self.biometric_client.match_once(
-                        user_id=self.biometric_user_id,
-                        timeout_s=self.capture_timeout_s,
-                        stop_event=getattr(self, "service_stop_event", None),
-                    )
-                except Exception as exc:
-                    logging.warning("Live T1 match_once error (%s); attempting S3 wake re-init...", exc)
                     try:
-                        self._check_sleep_wake_and_recover(force=True)
                         outcome, matched_uid, ident = self.biometric_client.match_once(
                             user_id=self.biometric_user_id,
                             timeout_s=self.capture_timeout_s,
                             stop_event=getattr(self, "service_stop_event", None),
+                            cancel_event=cancel_evt,
                         )
-                    except Exception as exc2:
-                        logging.error("Live T1 match_once failed after wake recovery: %s", exc2)
-                        return encode_packet(
-                            RSP_ERROR, seq, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(cmd, 0x04)
-                        )
+                    except Exception as exc:
+                        if cancel_evt.is_set():
+                            outcome, matched_uid, ident = "canceled", 0, b"\x00" * 16
+                        else:
+                            logging.warning("Live T1 match_once error (%s); attempting S3 wake re-init...", exc)
+                            try:
+                                self._check_sleep_wake_and_recover(force=True)
+                                outcome, matched_uid, ident = self.biometric_client.match_once(
+                                    user_id=self.biometric_user_id,
+                                    timeout_s=self.capture_timeout_s,
+                                    stop_event=getattr(self, "service_stop_event", None),
+                                    cancel_event=cancel_evt,
+                                )
+                            except Exception as exc2:
+                                logging.error("Live T1 match_once failed after wake recovery: %s", exc2)
+                                return encode_packet(
+                                    RSP_ERROR, seq, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(cmd, 0x04)
+                                )
+                finally:
+                    with cancel_lock:
+                        self._capture_in_flight = False
                 if outcome == "matched":
                     self._cached_match_uid = matched_uid
                     self._cached_match_ident = ident
@@ -1699,18 +2181,40 @@ class T1LiveBridgeServer(TouchIDSensorServer):
                     self._cached_match_expires_mono = 0.0
                     self._cached_match_uses_left = 0
 
+            if outcome == "no_identities":
+                logging.info(
+                    "Zero enrolled T1 identities (seq=%d); returning signed empty sample so WinBioLocateSensor can proceed to enrollment.",
+                    seq,
+                )
+                empty_digest = b"\x00" * 32
+                token = compute_assertion_token(seq, 0, empty_digest)
+                payload = CAPTURE_RSP_STRUCT.pack(
+                    0,
+                    80,
+                    0,
+                    FLAG_ENCLAVE_SIGNED,
+                    empty_digest,
+                    token,
+                )
+                return encode_packet(RSP_CAPTURE_RESULT, seq, STATUS_BAD_MATCH, payload)
+
+            if outcome == "canceled":
+                logging.info("Live Touch ID capture canceled (seq=%d)", seq)
+                return encode_packet(RSP_CAPTURE_RESULT, seq, STATUS_CANCELED, b"")
+
             if outcome == "matched":
-                digest = ENROLLED_FINGER_1_DIGEST
-                token = compute_assertion_token(seq, 1, digest)
+                finger_id, digest = resolve_finger_id_and_digest(matched_uid, ident)
+                token = compute_assertion_token(seq, finger_id, digest)
                 self.last_issued_seq_id = seq
                 self.last_issued_token = token
                 logging.info(
-                    "LIVE TOUCH ID MATCHED (uid=%d, ident=%s...)",
+                    "LIVE TOUCH ID MATCHED (uid=%d, finger_id=%d, ident=%s...)",
                     matched_uid,
+                    finger_id,
                     ident.hex()[:12],
                 )
                 payload = CAPTURE_RSP_STRUCT.pack(
-                    1,
+                    finger_id,
                     98,
                     0,
                     FLAG_ENCLAVE_SIGNED,
@@ -1781,6 +2285,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--enroll",
         action="store_true",
         help="Run an interactive Touch ID fingerprint enrollment on the live T1 before serving",
+    )
+    parser.add_argument(
+        "--list-fingers",
+        action="store_true",
+        help="List enrolled Touch ID identities stored in the T1 Secure Enclave and exit",
+    )
+    parser.add_argument(
+        "--remove-finger",
+        default=None,
+        metavar="SLOT_OR_UUID",
+        help="Remove one enrolled T1 fingerprint slot (finger_id 1..3 or UUID prefix) via BiometricKit 0x0D and exit",
     )
     parser.add_argument(
         "--match-test",
@@ -1880,6 +2395,7 @@ def main(
         biometric_client.connect()
         biometric_client.ensure_fdr_calibration(fdr)
         enrolled = biometric_client.restore_catacombs(user_id=args.user_id, force_restore=args.force_restore)
+        sync_finger_map(enrolled)
         logging.info("T1 Mesa enrolled identities count: %d", len(enrolled))
 
     def _cold_boot_rearm_wbiosrvc(srv: T1LiveBridgeServer) -> None:
@@ -1907,10 +2423,22 @@ def main(
             logging.warning("Cold-boot WbioSrvc re-arm skipped: %s", exc)
 
     if args.mode in ("live-t1", "live-usb"):
-        if args.enroll or args.match_test:
+        if args.enroll or args.match_test or getattr(args, "list_fingers", False) or getattr(args, "remove_finger", None):
             try:
                 _init_live_t1()
                 assert biometric_client is not None
+                if getattr(args, "list_fingers", False):
+                    ids = biometric_client.restore_catacombs(user_id=args.user_id)
+                    entries = _load_finger_map_unlocked(DEFAULT_FINGER_MAP_PATH)
+                    logging.info("Enrolled T1 identities for uid=%d: count=%d", args.user_id, len(ids))
+                    for idx, (uid, ident) in enumerate(ids, start=1):
+                        fid = entries.get(ident.hex().lower(), {}).get("finger_id", "?")
+                        logging.info("  [%d] finger_id=%s uid=%d ident=%s", idx, fid, uid, ident.hex())
+                    return 0
+                if getattr(args, "remove_finger", None):
+                    removed = biometric_client.remove_finger(args.remove_finger, user_id=args.user_id)
+                    logging.info("Successfully deleted T1 identity %s", removed.hex())
+                    return 0
                 if args.enroll:
                     logging.info("Place and lift your finger repeatedly on the Touch ID sensor to enroll...")
                     new_id = biometric_client.enroll_finger(user_id=args.user_id)
@@ -1924,6 +2452,8 @@ def main(
                     return 0 if outcome == "matched" else 2
             except Exception as exc:
                 logging.error("Live T1 BiometricKit / SEP session error: %s", exc)
+                return 1
+            finally:
                 if xart_server is not None:
                     xart_server.stop_event.set()
                 if biometric_client is not None:
@@ -1932,7 +2462,6 @@ def main(
                     ipv6_stack.stop()
                 if ncm_link is not None:
                     ncm_link.close()
-                return 1
         else:
             t1_ready_event = threading.Event()
             t1_init_failed = threading.Event()

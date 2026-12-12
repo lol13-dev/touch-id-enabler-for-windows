@@ -866,3 +866,308 @@ cleanup:
     (VOID)t1_scrub_buffer(rxBuf, sizeof(rxBuf));
     return hr;
 }
+
+static HRESULT WriteAllTransient(HANDLE hPipe, const uint8_t *buf, size_t len)
+{
+    size_t offset = 0u;
+    while (offset < len) {
+        DWORD chunk = (DWORD)((len - offset) > 65536u ? 65536u : (len - offset));
+        DWORD written = 0u;
+        if (!WriteFile(hPipe, buf + offset, chunk, &written, NULL)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        if (written == 0u) {
+            return HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+        }
+        offset += (size_t)written;
+    }
+    (VOID)FlushFileBuffers(hPipe);
+    return S_OK;
+}
+
+static HRESULT ReadExactTransient(HANDLE hPipe, uint8_t *buf, size_t len)
+{
+    size_t offset = 0u;
+    while (offset < len) {
+        DWORD chunk = (DWORD)((len - offset) > 65536u ? 65536u : (len - offset));
+        DWORD got = 0u;
+        if (!ReadFile(hPipe, buf + offset, chunk, &got, NULL)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        if (got == 0u) {
+            return HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+        }
+        offset += (size_t)got;
+    }
+    return S_OK;
+}
+
+HRESULT T1PipeTransportCancelOutOfBand(
+    T1_PIPE_TRANSPORT *pTransport,
+    uint32_t           seq_id,
+    T1AckResponse     *pOutAck)
+{
+    if (!ValidateTransportHandle(pTransport) || pOutAck == NULL) {
+        return (pOutAck == NULL) ? E_POINTER : E_INVALIDARG;
+    }
+
+    memset(pOutAck, 0, sizeof(*pOutAck));
+
+    wchar_t pipeName[T1_MAX_PIPE_NAME_CHARS];
+    memcpy(pipeName, pTransport->pipe_name, sizeof(pipeName));
+    pipeName[T1_MAX_PIPE_NAME_CHARS - 1u] = L'\0';
+
+    uint8_t txBuf[T1_MAX_FRAME_SIZE];
+    uint8_t rxBuf[T1_MAX_FRAME_SIZE];
+    memset(txBuf, 0, sizeof(txBuf));
+    memset(rxBuf, 0, sizeof(rxBuf));
+
+    HRESULT hr = E_FAIL;
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    size_t txLen = 0u;
+
+    uint32_t rustRc = t1_encode_simple_command(
+        T1_CMD_CANCEL,
+        seq_id,
+        txBuf,
+        sizeof(txBuf),
+        &txLen);
+    if (rustRc != T1_STATUS_SUCCESS) {
+        hr = T1MapBridgeStatusToHresult(rustRc);
+        goto cleanup;
+    }
+
+    ULONGLONG deadline = GetTickCount64() + 1000ULL;
+    for (;;) {
+        hPipe = CreateFileW(
+            pipeName,
+            GENERIC_READ | GENERIC_WRITE,
+            0u,
+            NULL,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL);
+        if (hPipe != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            (VOID)WaitNamedPipeW(pipeName, 100u);
+        } else if (err != ERROR_FILE_NOT_FOUND) {
+            hr = HRESULT_FROM_WIN32(err);
+            goto cleanup;
+        }
+        if (GetTickCount64() >= deadline) {
+            hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            goto cleanup;
+        }
+        Sleep(T1_PIPE_RETRY_INTERVAL_MS);
+    }
+
+    DWORD pipeMode = PIPE_READMODE_BYTE;
+    if (!SetNamedPipeHandleState(hPipe, &pipeMode, NULL, NULL)) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        goto cleanup;
+    }
+
+    hr = WriteAllTransient(hPipe, txBuf, txLen);
+    if (FAILED(hr)) {
+        goto cleanup;
+    }
+
+    hr = ReadExactTransient(hPipe, rxBuf, T1_HEADER_SIZE);
+    if (FAILED(hr)) {
+        goto cleanup;
+    }
+
+    T1PacketHeader prefixHdr;
+    memset(&prefixHdr, 0, sizeof(prefixHdr));
+    rustRc = t1_parse_header_prefix(rxBuf, T1_HEADER_SIZE, &prefixHdr);
+    if (rustRc != T1_STATUS_SUCCESS) {
+        hr = T1MapBridgeStatusToHresult(rustRc);
+        goto cleanup;
+    }
+
+    size_t totalFrameLen = (size_t)T1_HEADER_SIZE + (size_t)prefixHdr.payload_len;
+    if (totalFrameLen > sizeof(rxBuf)) {
+        hr = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        goto cleanup;
+    }
+
+    if (prefixHdr.payload_len > 0u) {
+        hr = ReadExactTransient(hPipe, rxBuf + T1_HEADER_SIZE, (size_t)prefixHdr.payload_len);
+        if (FAILED(hr)) {
+            goto cleanup;
+        }
+    }
+
+    T1PacketHeader hdr;
+    size_t payloadOff = 0u;
+    size_t payloadLen = 0u;
+    memset(&hdr, 0, sizeof(hdr));
+    rustRc = t1_validate_frame(rxBuf, totalFrameLen, &hdr, &payloadOff, &payloadLen);
+    if (rustRc != T1_STATUS_SUCCESS) {
+        hr = T1MapBridgeStatusToHresult(rustRc);
+        goto cleanup;
+    }
+
+    if (hdr.msg_type != T1_RSP_ACK) {
+        hr = (hdr.status != T1_STATUS_SUCCESS)
+                 ? T1MapBridgeStatusToHresult(hdr.status)
+                 : E_UNEXPECTED;
+        goto cleanup;
+    }
+
+    rustRc = t1_decode_ack_response(rxBuf + payloadOff, payloadLen, pOutAck);
+    if (rustRc != T1_STATUS_SUCCESS) {
+        hr = T1MapBridgeStatusToHresult(rustRc);
+        goto cleanup;
+    }
+
+    hr = (hdr.status == T1_STATUS_CANCELED || hdr.status == T1_STATUS_SUCCESS)
+             ? S_OK
+             : T1MapBridgeStatusToHresult(hdr.status);
+
+cleanup:
+    if (hPipe != INVALID_HANDLE_VALUE) {
+        (VOID)CloseHandle(hPipe);
+    }
+    (VOID)t1_scrub_buffer(txBuf, sizeof(txBuf));
+    (VOID)t1_scrub_buffer(rxBuf, sizeof(rxBuf));
+    return hr;
+}
+
+HRESULT T1PipeTransportClearIdentitiesOutOfBand(
+    T1_PIPE_TRANSPORT *pTransport,
+    uint32_t           seq_id,
+    T1AckResponse     *pOutAck)
+{
+    if (!ValidateTransportHandle(pTransport) || pOutAck == NULL) {
+        return (pOutAck == NULL) ? E_POINTER : E_INVALIDARG;
+    }
+
+    memset(pOutAck, 0, sizeof(*pOutAck));
+
+    wchar_t pipeName[T1_MAX_PIPE_NAME_CHARS];
+    memcpy(pipeName, pTransport->pipe_name, sizeof(pipeName));
+    pipeName[T1_MAX_PIPE_NAME_CHARS - 1u] = L'\0';
+
+    uint8_t txBuf[T1_MAX_FRAME_SIZE];
+    uint8_t rxBuf[T1_MAX_FRAME_SIZE];
+    memset(txBuf, 0, sizeof(txBuf));
+    memset(rxBuf, 0, sizeof(rxBuf));
+
+    HRESULT hr = E_FAIL;
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    size_t txLen = 0u;
+
+    uint32_t rustRc = t1_encode_simple_command(
+        T1_CMD_CLEAR_IDENTITIES,
+        seq_id,
+        txBuf,
+        sizeof(txBuf),
+        &txLen);
+    if (rustRc != T1_STATUS_SUCCESS) {
+        hr = T1MapBridgeStatusToHresult(rustRc);
+        goto cleanup;
+    }
+
+    ULONGLONG deadline = GetTickCount64() + 5000ULL;
+    for (;;) {
+        hPipe = CreateFileW(
+            pipeName,
+            GENERIC_READ | GENERIC_WRITE,
+            0u,
+            NULL,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL);
+        if (hPipe != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            (VOID)WaitNamedPipeW(pipeName, 100u);
+        } else if (err != ERROR_FILE_NOT_FOUND) {
+            hr = HRESULT_FROM_WIN32(err);
+            goto cleanup;
+        }
+        if (GetTickCount64() >= deadline) {
+            hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            goto cleanup;
+        }
+        Sleep(T1_PIPE_RETRY_INTERVAL_MS);
+    }
+
+    DWORD pipeMode = PIPE_READMODE_BYTE;
+    if (!SetNamedPipeHandleState(hPipe, &pipeMode, NULL, NULL)) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        goto cleanup;
+    }
+
+    hr = WriteAllTransient(hPipe, txBuf, txLen);
+    if (FAILED(hr)) {
+        goto cleanup;
+    }
+
+    hr = ReadExactTransient(hPipe, rxBuf, T1_HEADER_SIZE);
+    if (FAILED(hr)) {
+        goto cleanup;
+    }
+
+    T1PacketHeader prefixHdr;
+    memset(&prefixHdr, 0, sizeof(prefixHdr));
+    rustRc = t1_parse_header_prefix(rxBuf, T1_HEADER_SIZE, &prefixHdr);
+    if (rustRc != T1_STATUS_SUCCESS) {
+        hr = T1MapBridgeStatusToHresult(rustRc);
+        goto cleanup;
+    }
+
+    size_t totalFrameLen = (size_t)T1_HEADER_SIZE + (size_t)prefixHdr.payload_len;
+    if (totalFrameLen > sizeof(rxBuf)) {
+        hr = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        goto cleanup;
+    }
+
+    if (prefixHdr.payload_len > 0u) {
+        hr = ReadExactTransient(hPipe, rxBuf + T1_HEADER_SIZE, (size_t)prefixHdr.payload_len);
+        if (FAILED(hr)) {
+            goto cleanup;
+        }
+    }
+
+    T1PacketHeader hdr;
+    size_t payloadOff = 0u;
+    size_t payloadLen = 0u;
+    memset(&hdr, 0, sizeof(hdr));
+    rustRc = t1_validate_frame(rxBuf, totalFrameLen, &hdr, &payloadOff, &payloadLen);
+    if (rustRc != T1_STATUS_SUCCESS) {
+        hr = T1MapBridgeStatusToHresult(rustRc);
+        goto cleanup;
+    }
+
+    if (hdr.msg_type != T1_RSP_ACK) {
+        hr = (hdr.status != T1_STATUS_SUCCESS)
+                 ? T1MapBridgeStatusToHresult(hdr.status)
+                 : E_UNEXPECTED;
+        goto cleanup;
+    }
+
+    rustRc = t1_decode_ack_response(rxBuf + payloadOff, payloadLen, pOutAck);
+    if (rustRc != T1_STATUS_SUCCESS) {
+        hr = T1MapBridgeStatusToHresult(rustRc);
+        goto cleanup;
+    }
+
+    hr = (hdr.status == T1_STATUS_SUCCESS)
+             ? S_OK
+             : T1MapBridgeStatusToHresult(hdr.status);
+
+cleanup:
+    if (hPipe != INVALID_HANDLE_VALUE) {
+        (VOID)CloseHandle(hPipe);
+    }
+    (VOID)t1_scrub_buffer(txBuf, sizeof(txBuf));
+    (VOID)t1_scrub_buffer(rxBuf, sizeof(rxBuf));
+    return hr;
+}

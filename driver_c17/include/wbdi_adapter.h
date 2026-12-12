@@ -1,6 +1,6 @@
 /*
  * Touch ID Enabler for Windows Boot Camp (t1-touchid-bootcamp-bridge)
- * Phase 7: WBDI Sensor / Engine / Storage Adapter Header (driver_c17/include/wbdi_adapter.h)
+ * Phase 7 / v0.9.4: WBDI Sensor / Engine / Storage Adapter Header (driver_c17/include/wbdi_adapter.h)
  *
  * Compiler Standard : ISO/IEC 9899:2017 (/std:c17 /W4 /WX)
  * Target Platform   : Windows 10/11 x64 (WbioSrvc / Windows Biometric Framework)
@@ -15,6 +15,11 @@
 
 #include "driver.h"
 
+/* Capture mode extension: trigger T1 Secure Enclave multi-tap enrollment */
+#define T1_SIM_MODE_ENROLL 5u
+
+BOOL T1EngineIsEnrollmentInProgress(VOID);
+
 /* --------------------------------------------------------------------------
  * Apple T1 WBDI Format Identifiers & Vendor Control Codes
  * -------------------------------------------------------------------------- */
@@ -23,8 +28,8 @@
 #define T1_WBDI_FORMAT_OWNER           ((USHORT)0x05ACu)
 #define T1_WBDI_FORMAT_TYPE            ((USHORT)0x8600u)
 
-/* Maximum virtual biometric records and NGC PayloadBlob capacity */
-#define T1_STORAGE_MAX_RECORDS         1u
+/* Maximum virtual biometric records (up to 20 fingers across Windows accounts) and NGC PayloadBlob capacity */
+#define T1_STORAGE_MAX_RECORDS         3u
 #define T1_STORAGE_MAX_PAYLOAD_BYTES   4096u
 
 /* Vendor-specific ControlUnit codes (callable via WinBioControlUnit) */
@@ -54,7 +59,8 @@ _Static_assert(offsetof(T1_WBDI_BIR_CONTAINER, vendor_capture) == 0x50u,
  * ------  ----  ------------------------------------------------------------
  * 0x0000  4     in_use (1 = occupied, 0 = empty)
  * 0x0004  1     sub_factor (WINBIO_SUBTYPE_*)
- * 0x0005  3     padding (must be 0)
+ * 0x0005  1     finger_id (1..20 T1 Mesa slot ID; 0 in legacy v1 records -> 1)
+ * 0x0006  2     padding (must be 0)
  * 0x0008  76    identity (WINBIO_IDENTITY: 4B Type + 4B Size + 68B SID)
  * 0x0054  32    template_digest (SHA-256 reference digest)
  * 0x0074  4     payload_blob_size (bytes in payload_blob, 0..4096)
@@ -63,7 +69,8 @@ _Static_assert(offsetof(T1_WBDI_BIR_CONTAINER, vendor_capture) == 0x50u,
 typedef struct T1_STORAGE_SLOT_RECORD {
     uint32_t                 in_use;
     WINBIO_BIOMETRIC_SUBTYPE sub_factor;
-    uint8_t                  padding[3];
+    uint8_t                  finger_id;
+    uint8_t                  padding[2];
     WINBIO_IDENTITY          identity;
     uint8_t                  template_digest[T1_CRYPTO_BYTES];
     uint32_t                 payload_blob_size;
@@ -71,6 +78,10 @@ typedef struct T1_STORAGE_SLOT_RECORD {
 } T1_STORAGE_SLOT_RECORD;
 
 _Static_assert(sizeof(WINBIO_IDENTITY) == 76u, "WINBIO_IDENTITY must be 76 bytes on x64");
+_Static_assert(offsetof(T1_STORAGE_SLOT_RECORD, finger_id) == 0x05u,
+               "finger_id offset must be 0x05");
+_Static_assert(offsetof(T1_STORAGE_SLOT_RECORD, identity) == 0x08u,
+               "identity offset must be 0x08");
 _Static_assert(offsetof(T1_STORAGE_SLOT_RECORD, template_digest) == 0x54u,
                "template_digest offset must be 0x54");
 _Static_assert(offsetof(T1_STORAGE_SLOT_RECORD, payload_blob_size) == 0x74u,

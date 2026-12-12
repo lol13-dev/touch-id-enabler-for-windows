@@ -141,4 +141,18 @@ HRESULT T1PipeTransportCancel(
     uint32_t           seq_id,
     T1AckResponse     *pOutAck);
 
+HRESULT T1PipeTransportCancelOutOfBand(
+    T1_PIPE_TRANSPORT *pTransport,
+    uint32_t           seq_id,
+    T1AckResponse     *pOutAck);
+
+#ifndef T1_CMD_CLEAR_IDENTITIES
+#define T1_CMD_CLEAR_IDENTITIES        ((uint16_t)0x0007u)
+#endif
+
+HRESULT T1PipeTransportClearIdentitiesOutOfBand(
+    T1_PIPE_TRANSPORT *pTransport,
+    uint32_t           seq_id,
+    T1AckResponse     *pOutAck);
+
 #endif /* T1_PIPE_TRANSPORT_H */

@@ -39,6 +39,7 @@ S_OK = 0x00000000
 E_POINTER = 0x80004003
 E_INVALIDARG = 0x80070057
 WINBIO_E_NO_MATCH = 0x80098005
+WINBIO_E_DATABASE_NO_RESULTS = 0x8009801F
 
 # WBDI Adapter & Biometric Constants (winbio_types.h / winbio_adapter.h)
 WINBIO_ADAPTER_TYPE_SENSOR = 1
@@ -474,7 +475,7 @@ def run_verification() -> int:
         assert u32_hr(st_iface.DeleteRecord(ctypes.byref(pipeline), ctypes.byref(identity), WINBIO_ANSI_381_POS_RH_INDEX_FINGER)) == S_OK
         assert u32_hr(st_iface.GetDatabaseSize(ctypes.byref(pipeline), ctypes.byref(avail), ctypes.byref(total))) == S_OK
         assert avail.value == max_records
-        assert u32_hr(st_iface.QueryBySubject(ctypes.byref(pipeline), ctypes.byref(identity), WINBIO_ANSI_381_POS_RH_INDEX_FINGER)) == WINBIO_E_NO_MATCH
+        assert u32_hr(st_iface.QueryBySubject(ctypes.byref(pipeline), ctypes.byref(identity), WINBIO_ANSI_381_POS_RH_INDEX_FINGER)) == WINBIO_E_DATABASE_NO_RESULTS
         assert u32_hr(st_iface.Detach(ctypes.byref(pipeline))) == S_OK
         assert pipeline.StorageContext is None
         print("[PASS] 5/5 DeleteRecord zeroization & StorageDetach completed cleanly")

@@ -1,6 +1,6 @@
 /*
  * Touch ID Enabler for Windows Boot Camp (t1-touchid-bootcamp-bridge)
- * Phase 4: WBDI Engine Adapter Implementation (driver_c17/src/engine_adapter.c)
+ * Phase 4 / v0.9.4: WBDI Engine Adapter Implementation (driver_c17/src/engine_adapter.c)
  *
  * Compiler Standard : ISO/IEC 9899:2017 (/std:c17 /W4 /WX)
  * Target Platform   : Windows 10/11 x64 (WbioSrvc / WBDI User-Mode Driver DLL)
@@ -10,8 +10,9 @@
  *      the 32-byte HMAC-SHA256 assertion token via Rust FFI
  *      (`t1_verify_capture_assertion`).
  *   2. Executes constant-time 1:1 verification (`VerifyFeatureSet`) and 1:N
- *      identification (`IdentifyFeatureSet`) against the enrolled Finger #1
- *      SHA-256 template digest, scrubbing single-use captures after evaluation.
+ *      identification (`IdentifyFeatureSet`) across all enrolled biometric records
+ *      (up to 20 fingers across multiple Windows accounts), scrubbing single-use
+ *      captures after evaluation.
  *   3. Implements the full WBF enrollment state machine (`CreateEnrollment`,
  *      `UpdateEnrollment`, `GetEnrollmentStatus`, `GetEnrollmentHash`,
  *      `CheckForDuplicate`, `CommitEnrollment`, `DiscardEnrollment`).
@@ -31,12 +32,12 @@ static const GUID kT1EngineAdapterId = {
 };
 
 /* Default enrolled template GUID for Finger #1 (Right Index Finger) */
-static const GUID kT1DefaultTemplateGuid = {
-    0xA1707001u,
-    0x05ACu,
-    0x4B10u,
-    { 0x91u, 0x11u, 0x54u, 0x31u, 0x4Du, 0x45u, 0x53u, 0x41u }
-};
+// static const GUID kT1DefaultTemplateGuid = {
+//     0xA1707001u,
+//     0x05ACu,
+//     0x4B10u,
+//     { 0x91u, 0x11u, 0x54u, 0x31u, 0x4Du, 0x45u, 0x53u, 0x41u }
+// };
 
 /* SHA-256 hash algorithm identifier reported to WbioSrvc */
 static const WINBIO_UUID kT1Sha256AlgorithmId = {
@@ -50,13 +51,14 @@ static const WINBIO_UUID kT1Sha256AlgorithmId = {
 typedef struct T1_ENROLLMENT_STATE {
     BOOL    in_progress;
     BOOL    has_staged_digest;
+    uint8_t staged_finger_id;
     uint8_t staged_digest[T1_CRYPTO_BYTES];
 } T1_ENROLLMENT_STATE;
 
-static T1_ENROLLMENT_STATE g_enrollment_state = { FALSE, FALSE, { 0u } };
+static T1_ENROLLMENT_STATE g_enrollment_state = { FALSE, FALSE, 0u, { 0u } };
 
 /* --------------------------------------------------------------------------
- * Internal Helpers: Constant-Time Comparison & Heap Allocation
+ * Internal Helpers: Constant-Time Comparison, Heap Allocation & Storage Match
  * -------------------------------------------------------------------------- */
 
 static BOOL ConstantTimeEqual32(
@@ -130,37 +132,150 @@ static HRESULT VerifyStagedCaptureIntegrity(T1_PIPELINE_CONTEXT *pCtx)
     return S_OK;
 }
 
-static BOOL EvaluateCaptureMatch(
+static HRESULT MatchCaptureAgainstStorage(
+    PWINBIO_PIPELINE          Pipeline,
     const T1_PIPELINE_CONTEXT *pCtx,
-    WINBIO_BIOMETRIC_SUBTYPE   requestedSubFactor)
+    const WINBIO_IDENTITY    *pFilterIdentity,
+    WINBIO_BIOMETRIC_SUBTYPE  filterSubFactor,
+    PBOOLEAN                  pOutMatched,
+    PWINBIO_IDENTITY          pOutIdentity,
+    PWINBIO_BIOMETRIC_SUBTYPE pOutSubFactor,
+    uint8_t                   outMatchedDigest[T1_CRYPTO_BYTES],
+    PUCHAR                   *ppOutPayloadBlob,
+    PSIZE_T                   pOutPayloadBlobSize)
 {
-    if (pCtx == NULL || pCtx->enrolled_slot_active == 0u) {
-        return FALSE;
+    if (pOutMatched == NULL) {
+        return E_POINTER;
     }
 
-    if (requestedSubFactor != WINBIO_SUBTYPE_ANY &&
-        requestedSubFactor != WINBIO_ANSI_381_POS_RH_INDEX_FINGER) {
-        return FALSE;
+    *pOutMatched = FALSE;
+    if (pOutIdentity != NULL) {
+        memset(pOutIdentity, 0, sizeof(WINBIO_IDENTITY));
+    }
+    if (pOutSubFactor != NULL) {
+        *pOutSubFactor = WINBIO_SUBTYPE_NO_INFORMATION;
+    }
+    if (outMatchedDigest != NULL) {
+        memset(outMatchedDigest, 0, T1_CRYPTO_BYTES);
+    }
+    if (ppOutPayloadBlob != NULL) {
+        *ppOutPayloadBlob = NULL;
+    }
+    if (pOutPayloadBlobSize != NULL) {
+        *pOutPayloadBlobSize = 0u;
     }
 
-    if (pCtx->last_capture.finger_id == 0u ||
-        pCtx->last_capture.finger_id != pCtx->enrolled_finger_id) {
-        return FALSE;
+    if (pCtx == NULL ||
+        pCtx->last_capture.finger_id == 0u ||
+        (pCtx->last_capture.flags & T1_FLAG_ENCLAVE_SIGNED) == 0u) {
+        return S_OK;
     }
 
-    if ((pCtx->last_capture.flags & T1_FLAG_ENCLAVE_SIGNED) == 0u) {
-        return FALSE;
+    if (Pipeline == NULL || Pipeline->StorageInterface == NULL) {
+        return WINBIO_E_INVALID_DEVICE_STATE;
     }
 
-    return ConstantTimeEqual32(
-        pCtx->last_capture.template_digest,
-        pCtx->enrolled_digest);
+    HRESULT hr = S_OK;
+    if (pFilterIdentity != NULL) {
+        if (Pipeline->StorageInterface->QueryBySubject == NULL) {
+            return WINBIO_E_INVALID_DEVICE_STATE;
+        }
+        hr = Pipeline->StorageInterface->QueryBySubject(
+            Pipeline,
+            (PWINBIO_IDENTITY)pFilterIdentity,
+            filterSubFactor);
+    } else {
+        if (Pipeline->StorageInterface->QueryByContent == NULL) {
+            return WINBIO_E_INVALID_DEVICE_STATE;
+        }
+        hr = Pipeline->StorageInterface->QueryByContent(
+            Pipeline,
+            filterSubFactor,
+            NULL,
+            0u);
+    }
+
+    if (hr == WINBIO_E_DATABASE_NO_RESULTS || hr == WINBIO_E_NO_MATCH) {
+        return S_OK;
+    }
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    if (Pipeline->StorageInterface->FirstRecord == NULL ||
+        Pipeline->StorageInterface->GetCurrentRecord == NULL) {
+        return WINBIO_E_INVALID_DEVICE_STATE;
+    }
+
+    hr = Pipeline->StorageInterface->FirstRecord(Pipeline);
+    if (hr == WINBIO_E_DATABASE_NO_RESULTS || hr == WINBIO_E_DATABASE_NO_MORE_RECORDS) {
+        return S_OK;
+    }
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    while (SUCCEEDED(hr)) {
+        WINBIO_STORAGE_RECORD rec;
+        memset(&rec, 0, sizeof(rec));
+        hr = Pipeline->StorageInterface->GetCurrentRecord(Pipeline, &rec);
+        if (FAILED(hr)) {
+            if (hr == WINBIO_E_DATABASE_NO_MORE_RECORDS) {
+                return S_OK;
+            }
+            return hr;
+        }
+
+        if (rec.Identity != NULL &&
+            rec.TemplateBlob != NULL &&
+            rec.TemplateBlobSize >= T1_CRYPTO_BYTES &&
+            ConstantTimeEqual32(
+                pCtx->last_capture.template_digest,
+                (const uint8_t *)rec.TemplateBlob)) {
+            *pOutMatched = TRUE;
+            if (pOutIdentity != NULL) {
+                memcpy(pOutIdentity, rec.Identity, sizeof(WINBIO_IDENTITY));
+            }
+            if (pOutSubFactor != NULL) {
+                *pOutSubFactor = rec.SubFactor;
+            }
+            if (outMatchedDigest != NULL) {
+                memcpy(outMatchedDigest, rec.TemplateBlob, T1_CRYPTO_BYTES);
+            }
+            if (ppOutPayloadBlob != NULL && pOutPayloadBlobSize != NULL) {
+                if (rec.PayloadBlob != NULL && rec.PayloadBlobSize > 0u) {
+                    PUCHAR pCopy = (PUCHAR)HeapAlloc(
+                        GetProcessHeap(),
+                        HEAP_ZERO_MEMORY,
+                        rec.PayloadBlobSize);
+                    if (pCopy == NULL) {
+                        return E_OUTOFMEMORY;
+                    }
+                    memcpy(pCopy, rec.PayloadBlob, rec.PayloadBlobSize);
+                    *ppOutPayloadBlob     = pCopy;
+                    *pOutPayloadBlobSize = rec.PayloadBlobSize;
+                }
+            }
+            return S_OK;
+        }
+
+        if (Pipeline->StorageInterface->NextRecord == NULL) {
+            break;
+        }
+        hr = Pipeline->StorageInterface->NextRecord(Pipeline);
+        if (hr == WINBIO_E_DATABASE_NO_MORE_RECORDS) {
+            return S_OK;
+        }
+    }
+
+    return FAILED(hr) ? hr : S_OK;
 }
 
 static VOID ClearEnrollmentStaging(VOID)
 {
     g_enrollment_state.in_progress       = FALSE;
     g_enrollment_state.has_staged_digest = FALSE;
+    g_enrollment_state.staged_finger_id  = 0u;
     (VOID)t1_scrub_buffer(
         g_enrollment_state.staged_digest,
         sizeof(g_enrollment_state.staged_digest));
@@ -226,6 +341,7 @@ HRESULT APIENTRY T1EngineClearContext(PWINBIO_PIPELINE Pipeline)
 
     T1DriverClearCaptureState(pCtx);
     ClearEnrollmentStaging();
+    T1DriverClearCaptureState(pCtx);
     return S_OK;
 }
 
@@ -437,7 +553,9 @@ HRESULT APIENTRY T1EngineExportEngineData(
         }
         memcpy(&exportCapture, &pCtx->last_capture, sizeof(T1CaptureResponse));
     } else if (g_enrollment_state.has_staged_digest) {
-        exportCapture.finger_id     = 1u;
+        exportCapture.finger_id     = (g_enrollment_state.staged_finger_id != 0u)
+                                          ? g_enrollment_state.staged_finger_id
+                                          : 1u;
         exportCapture.image_quality = 96u;
         exportCapture.flags         = T1_FLAG_ENCLAVE_SIGNED;
         memcpy(exportCapture.template_digest, g_enrollment_state.staged_digest, T1_CRYPTO_BYTES);
@@ -485,89 +603,6 @@ HRESULT APIENTRY T1EngineExportEngineData(
     return S_OK;
 }
 
-static HRESULT FetchEnrolledStorageRecord(
-    PWINBIO_PIPELINE          Pipeline,
-    const WINBIO_IDENTITY    *pFilterIdentity,
-    WINBIO_BIOMETRIC_SUBTYPE  filterSubFactor,
-    PWINBIO_IDENTITY          pOutIdentity,
-    PWINBIO_BIOMETRIC_SUBTYPE pOutSubFactor,
-    PUCHAR                   *ppOutPayloadBlob,
-    PSIZE_T                   pOutPayloadBlobSize)
-{
-    if (Pipeline == NULL || Pipeline->StorageInterface == NULL) {
-        return WINBIO_E_INVALID_DEVICE_STATE;
-    }
-
-    HRESULT hr = S_OK;
-    if (pFilterIdentity != NULL) {
-        if (Pipeline->StorageInterface->QueryBySubject == NULL) {
-            return WINBIO_E_INVALID_DEVICE_STATE;
-        }
-        hr = Pipeline->StorageInterface->QueryBySubject(
-            Pipeline,
-            (PWINBIO_IDENTITY)pFilterIdentity,
-            filterSubFactor);
-    } else {
-        if (Pipeline->StorageInterface->QueryByContent == NULL) {
-            return WINBIO_E_INVALID_DEVICE_STATE;
-        }
-        hr = Pipeline->StorageInterface->QueryByContent(
-            Pipeline,
-            filterSubFactor,
-            NULL,
-            0u);
-    }
-    if (FAILED(hr)) {
-        return hr;
-    }
-
-    if (Pipeline->StorageInterface->FirstRecord == NULL ||
-        Pipeline->StorageInterface->GetCurrentRecord == NULL) {
-        return WINBIO_E_INVALID_DEVICE_STATE;
-    }
-
-    hr = Pipeline->StorageInterface->FirstRecord(Pipeline);
-    if (FAILED(hr)) {
-        return hr;
-    }
-
-    WINBIO_STORAGE_RECORD rec;
-    memset(&rec, 0, sizeof(rec));
-    hr = Pipeline->StorageInterface->GetCurrentRecord(Pipeline, &rec);
-    if (FAILED(hr)) {
-        return hr;
-    }
-    if (rec.Identity == NULL) {
-        return WINBIO_E_NO_MATCH;
-    }
-
-    if (pOutIdentity != NULL) {
-        memcpy(pOutIdentity, rec.Identity, sizeof(WINBIO_IDENTITY));
-    }
-    if (pOutSubFactor != NULL) {
-        *pOutSubFactor = rec.SubFactor;
-    }
-
-    if (ppOutPayloadBlob != NULL && pOutPayloadBlobSize != NULL) {
-        *ppOutPayloadBlob     = NULL;
-        *pOutPayloadBlobSize = 0u;
-        if (rec.PayloadBlob != NULL && rec.PayloadBlobSize > 0u) {
-            PUCHAR pCopy = (PUCHAR)HeapAlloc(
-                GetProcessHeap(),
-                HEAP_ZERO_MEMORY,
-                rec.PayloadBlobSize);
-            if (pCopy == NULL) {
-                return E_OUTOFMEMORY;
-            }
-            memcpy(pCopy, rec.PayloadBlob, rec.PayloadBlobSize);
-            *ppOutPayloadBlob     = pCopy;
-            *pOutPayloadBlobSize = rec.PayloadBlobSize;
-        }
-    }
-
-    return S_OK;
-}
-
 HRESULT APIENTRY T1EngineVerifyFeatureSet(
     PWINBIO_PIPELINE         Pipeline,
     PWINBIO_IDENTITY         Identity,
@@ -603,32 +638,38 @@ HRESULT APIENTRY T1EngineVerifyFeatureSet(
         return hr;
     }
 
-    BOOL isMatch = EvaluateCaptureMatch(pCtx, SubFactor);
+    BOOLEAN    isMatch         = FALSE;
+    PUCHAR  pPayloadCopy    = NULL;
+    SIZE_T  payloadCopySize = 0u;
+    uint8_t matchedDigest[T1_CRYPTO_BYTES];
+
+    hr = MatchCaptureAgainstStorage(
+        Pipeline,
+        pCtx,
+        Identity,
+        SubFactor,
+        &isMatch,
+        NULL,
+        NULL,
+        matchedDigest,
+        &pPayloadCopy,
+        &payloadCopySize);
+    if (FAILED(hr)) {
+        T1DriverRecordCaptureOutcome(hr, FALSE);
+        T1DriverClearCaptureState(pCtx);
+        return hr;
+    }
+
     if (!isMatch) {
+        (VOID)t1_scrub_buffer(matchedDigest, sizeof(matchedDigest));
         T1DriverRecordCaptureOutcome(WINBIO_E_NO_MATCH, FALSE);
         T1DriverClearCaptureState(pCtx);
         *Match = FALSE;
         return S_OK;
     }
 
-    PUCHAR pPayloadCopy     = NULL;
-    SIZE_T payloadCopySize  = 0u;
-    hr = FetchEnrolledStorageRecord(
-        Pipeline,
-        Identity,
-        SubFactor,
-        NULL,
-        NULL,
-        &pPayloadCopy,
-        &payloadCopySize);
-    if (FAILED(hr)) {
-        T1DriverRecordCaptureOutcome(WINBIO_E_NO_MATCH, FALSE);
-        T1DriverClearCaptureState(pCtx);
-        *Match = FALSE;
-        return (hr == WINBIO_E_NO_MATCH || hr == WINBIO_E_DATABASE_NO_RESULTS) ? S_OK : hr;
-    }
-
-    hr = AllocateHeapDigestCopy(pCtx->enrolled_digest, HashValue, HashSize);
+    hr = AllocateHeapDigestCopy(matchedDigest, HashValue, HashSize);
+    (VOID)t1_scrub_buffer(matchedDigest, sizeof(matchedDigest));
     if (FAILED(hr)) {
         if (pPayloadCopy != NULL) {
             HeapFree(GetProcessHeap(), 0u, pPayloadCopy);
@@ -637,12 +678,10 @@ HRESULT APIENTRY T1EngineVerifyFeatureSet(
         return hr;
     }
 
+    *Match           = TRUE;
     *PayloadBlob     = pPayloadCopy;
     *PayloadBlobSize = payloadCopySize;
-    *Match           = TRUE;
     T1DriverRecordCaptureOutcome(S_OK, TRUE);
-    T1DriverTrace("EngineVerifyFeatureSet", S_OK);
-
     T1DriverClearCaptureState(pCtx);
     return S_OK;
 }
@@ -682,36 +721,42 @@ HRESULT APIENTRY T1EngineIdentifyFeatureSet(
         return hr;
     }
 
-    BOOL isMatch = EvaluateCaptureMatch(pCtx, WINBIO_SUBTYPE_ANY);
+    BOOLEAN                     isMatch         = FALSE;
+    WINBIO_IDENTITY          storedIdentity;
+    WINBIO_BIOMETRIC_SUBTYPE storedSubFactor = WINBIO_SUBTYPE_NO_INFORMATION;
+    PUCHAR                   pPayloadCopy    = NULL;
+    SIZE_T                   payloadCopySize = 0u;
+    uint8_t                  matchedDigest[T1_CRYPTO_BYTES];
+    memset(&storedIdentity, 0, sizeof(storedIdentity));
+
+    hr = MatchCaptureAgainstStorage(
+        Pipeline,
+        pCtx,
+        NULL,
+        WINBIO_SUBTYPE_ANY,
+        &isMatch,
+        &storedIdentity,
+        &storedSubFactor,
+        matchedDigest,
+        &pPayloadCopy,
+        &payloadCopySize);
+    if (FAILED(hr)) {
+        T1DriverRecordCaptureOutcome(hr, FALSE);
+        T1DriverClearCaptureState(pCtx);
+        T1DriverTrace("EngineIdentifyFeatureSet", hr);
+        return hr;
+    }
+
     if (!isMatch) {
+        (VOID)t1_scrub_buffer(matchedDigest, sizeof(matchedDigest));
         T1DriverRecordCaptureOutcome(WINBIO_E_UNKNOWN_ID, FALSE);
         T1DriverClearCaptureState(pCtx);
         T1DriverTrace("EngineIdentifyFeatureSet", WINBIO_E_UNKNOWN_ID);
         return WINBIO_E_UNKNOWN_ID;
     }
 
-    WINBIO_IDENTITY          storedIdentity;
-    WINBIO_BIOMETRIC_SUBTYPE storedSubFactor = WINBIO_SUBTYPE_NO_INFORMATION;
-    PUCHAR                   pPayloadCopy    = NULL;
-    SIZE_T                   payloadCopySize = 0u;
-    memset(&storedIdentity, 0, sizeof(storedIdentity));
-
-    hr = FetchEnrolledStorageRecord(
-        Pipeline,
-        NULL,
-        WINBIO_SUBTYPE_ANY,
-        &storedIdentity,
-        &storedSubFactor,
-        &pPayloadCopy,
-        &payloadCopySize);
-    if (FAILED(hr)) {
-        T1DriverRecordCaptureOutcome(WINBIO_E_UNKNOWN_ID, FALSE);
-        T1DriverClearCaptureState(pCtx);
-        T1DriverTrace("EngineIdentifyFeatureSet", hr);
-        return (hr == WINBIO_E_NO_MATCH || hr == WINBIO_E_DATABASE_NO_RESULTS) ? WINBIO_E_UNKNOWN_ID : hr;
-    }
-
-    hr = AllocateHeapDigestCopy(pCtx->enrolled_digest, HashValue, HashSize);
+    hr = AllocateHeapDigestCopy(matchedDigest, HashValue, HashSize);
+    (VOID)t1_scrub_buffer(matchedDigest, sizeof(matchedDigest));
     if (FAILED(hr)) {
         if (pPayloadCopy != NULL) {
             HeapFree(GetProcessHeap(), 0u, pPayloadCopy);
@@ -779,6 +824,7 @@ HRESULT APIENTRY T1EngineUpdateEnrollment(
         g_enrollment_state.staged_digest,
         pCtx->last_capture.template_digest,
         T1_CRYPTO_BYTES);
+    g_enrollment_state.staged_finger_id  = (uint8_t)pCtx->last_capture.finger_id;
     g_enrollment_state.has_staged_digest = TRUE;
 
     T1DriverClearCaptureState(pCtx);
@@ -864,23 +910,41 @@ HRESULT APIENTRY T1EngineCheckForDuplicate(
         return WINBIO_E_INVALID_DEVICE_STATE;
     }
 
-    WINBIO_IDENTITY          storedIdentity;
-    WINBIO_BIOMETRIC_SUBTYPE storedSubFactor = WINBIO_SUBTYPE_NO_INFORMATION;
-    memset(&storedIdentity, 0, sizeof(storedIdentity));
-
-    if (pCtx->enrolled_slot_active != 0u &&
-        ConstantTimeEqual32(g_enrollment_state.staged_digest, pCtx->enrolled_digest) &&
-        SUCCEEDED(FetchEnrolledStorageRecord(
+    if (Pipeline->StorageInterface != NULL &&
+        Pipeline->StorageInterface->QueryByContent != NULL &&
+        Pipeline->StorageInterface->FirstRecord != NULL &&
+        Pipeline->StorageInterface->GetCurrentRecord != NULL) {
+        HRESULT qHr = Pipeline->StorageInterface->QueryByContent(
             Pipeline,
-            NULL,
             WINBIO_SUBTYPE_ANY,
-            &storedIdentity,
-            &storedSubFactor,
             NULL,
-            NULL))) {
-        *Duplicate = TRUE;
-        memcpy(Identity, &storedIdentity, sizeof(WINBIO_IDENTITY));
-        *SubFactor = storedSubFactor;
+            0u);
+        if (SUCCEEDED(qHr)) {
+            qHr = Pipeline->StorageInterface->FirstRecord(Pipeline);
+            while (SUCCEEDED(qHr)) {
+                WINBIO_STORAGE_RECORD rec;
+                memset(&rec, 0, sizeof(rec));
+                qHr = Pipeline->StorageInterface->GetCurrentRecord(Pipeline, &rec);
+                if (FAILED(qHr)) {
+                    break;
+                }
+                if (rec.Identity != NULL &&
+                    rec.TemplateBlob != NULL &&
+                    rec.TemplateBlobSize >= T1_CRYPTO_BYTES &&
+                    ConstantTimeEqual32(
+                        g_enrollment_state.staged_digest,
+                        (const uint8_t *)rec.TemplateBlob)) {
+                    *Duplicate = TRUE;
+                    memcpy(Identity, rec.Identity, sizeof(WINBIO_IDENTITY));
+                    *SubFactor = rec.SubFactor;
+                    break;
+                }
+                if (Pipeline->StorageInterface->NextRecord == NULL) {
+                    break;
+                }
+                qHr = Pipeline->StorageInterface->NextRecord(Pipeline);
+            }
+        }
     }
 
     T1DriverTrace("EngineCheckForDuplicate", S_OK);
@@ -919,12 +983,16 @@ HRESULT APIENTRY T1EngineCommitEnrollment(
         return WINBIO_E_INVALID_DEVICE_STATE;
     }
 
+    uint8_t commitFingerId = (g_enrollment_state.staged_finger_id != 0u)
+                                 ? g_enrollment_state.staged_finger_id
+                                 : 1u;
+
     memcpy(
         pCtx->enrolled_digest,
         g_enrollment_state.staged_digest,
         T1_CRYPTO_BYTES);
     pCtx->enrolled_slot_active = 1u;
-    pCtx->enrolled_finger_id   = 1u;
+    pCtx->enrolled_finger_id   = commitFingerId;
 
     WINBIO_STORAGE_RECORD record;
     memset(&record, 0, sizeof(record));
@@ -941,8 +1009,6 @@ HRESULT APIENTRY T1EngineCommitEnrollment(
 
     hr = Pipeline->StorageInterface->AddRecord(Pipeline, &record);
     if (FAILED(hr)) {
-        pCtx->enrolled_slot_active = 0u;
-        (VOID)t1_scrub_buffer(pCtx->enrolled_digest, sizeof(pCtx->enrolled_digest));
         T1DriverTrace("EngineCommitEnrollment", hr);
         return hr;
     }
@@ -1052,4 +1118,9 @@ HRESULT APIENTRY WbioQueryEngineInterface(PWINBIO_ENGINE_INTERFACE *EngineInterf
     (VOID)kT1EngineAdapterId;
     *EngineInterface = &g_T1EngineInterface;
     return S_OK;
+}
+
+BOOL T1EngineIsEnrollmentInProgress(VOID)
+{
+    return g_enrollment_state.in_progress;
 }

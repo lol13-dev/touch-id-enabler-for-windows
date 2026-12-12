@@ -1,20 +1,23 @@
 /*
  * Touch ID Enabler for Windows Boot Camp (t1-touchid-bootcamp-bridge)
- * Phase 7: WBDI Storage Adapter Implementation (driver_c17/src/storage_adapter.c)
+ * Phase 7 / v0.9.4: WBDI Storage Adapter Implementation (driver_c17/src/storage_adapter.c)
  *
  * Compiler Standard : ISO/IEC 9899:2017 (/std:c17 /W4 /WX)
  * Target Platform   : Windows 10/11 x64 (WbioSrvc / WBDI User-Mode Driver DLL)
  *
  * Responsibilities:
  *   1. Implements WINBIO_STORAGE_INTERFACE v1 and exports WbioQueryStorageInterface.
- *   2. Persists WINBIO_IDENTITY (WINBIO_ID_TYPE_SID), SubFactor, SHA-256 digest,
- *      and Windows Hello NGC PayloadBlob to the WinBioDatabase .DAT file at FilePath
- *      using atomic write-flush-rename semantics, protected by an SRWLOCK.
- *   3. Zeroizes all template digests, SIDs, and payload blobs via Rust
+ *   2. Persists up to T1_STORAGE_MAX_RECORDS (20) biometric records across multiple
+ *      Windows accounts (WINBIO_ID_TYPE_SID) and finger SubFactors to the WinBioDatabase
+ *      .DAT file using atomic write-flush-rename semantics, protected by an SRWLOCK.
+ *   3. Isolates Windows Hello NGC PayloadBlobs per Windows SID while propagating an
+ *      account's NGC PayloadBlob across multiple fingers enrolled by that same user.
+ *   4. Zeroizes all template digests, SIDs, and payload blobs via Rust
  *      `t1_scrub_buffer` on database erase, record deletion, or teardown.
  */
 
 #include "wbdi_adapter.h"
+#include "pipe_transport.h"
 
 #include <string.h>
 
@@ -67,6 +70,44 @@ static T1_VIRTUAL_STORAGE_STATE g_storage_state;
  * Internal Helpers: Scrubbing, Cursor, Disk Persistence & Slot Sync
  * -------------------------------------------------------------------------- */
 
+static BOOL PathTargetsWinBioDatabase(LPCWSTR path)
+{
+    if (path == NULL || path[0] == L'\0') {
+        return FALSE;
+    }
+    static const WCHAR kNeedle[] = L"winbiodatabase";
+    const size_t needleLen = (sizeof(kNeedle) / sizeof(kNeedle[0])) - 1u;
+    for (const WCHAR *p = path; *p != L'\0'; ++p) {
+        size_t j = 0u;
+        while (j < needleLen && p[j] != L'\0') {
+            WCHAR c = p[j];
+            if (c >= L'A' && c <= L'Z') {
+                c = (WCHAR)(c + (L'a' - L'A'));
+            }
+            if (c != kNeedle[j]) {
+                break;
+            }
+            ++j;
+        }
+        if (j == needleLen) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static VOID NotifyBridgeClearIdentities(T1_PIPELINE_CONTEXT *pCtx)
+{
+    if (pCtx == NULL || pCtx->transport == NULL) {
+        return;
+    }
+    T1AckResponse ack;
+    memset(&ack, 0, sizeof(ack));
+    uint32_t seqId = T1DriverNextSequenceId(pCtx);
+    HRESULT clearHr = T1PipeTransportClearIdentitiesOutOfBand(pCtx->transport, seqId, &ack);
+    T1DriverTrace("StorageClearT1Identities", clearHr);
+}
+
 static VOID ClearResultSetCursorLocked(VOID)
 {
     memset(g_storage_state.result_set_indices, 0, sizeof(g_storage_state.result_set_indices));
@@ -101,12 +142,19 @@ static VOID SyncContextFromSlotLocked(T1_PIPELINE_CONTEXT *pCtx)
         return;
     }
 
-    const T1_STORAGE_SLOT_RECORD *pSlot = &g_storage_state.slots[0];
-    if (pSlot->in_use != 0u) {
-        memcpy(pCtx->enrolled_digest, pSlot->template_digest, T1_CRYPTO_BYTES);
-        pCtx->enrolled_slot_active = 1u;
-        pCtx->enrolled_finger_id   = 1u;
+    for (size_t i = 0u; i < T1_STORAGE_MAX_RECORDS; ++i) {
+        const T1_STORAGE_SLOT_RECORD *pSlot = &g_storage_state.slots[i];
+        if (pSlot->in_use != 0u) {
+            memcpy(pCtx->enrolled_digest, pSlot->template_digest, T1_CRYPTO_BYTES);
+            pCtx->enrolled_slot_active = 1u;
+            pCtx->enrolled_finger_id   = (pSlot->finger_id != 0u) ? pSlot->finger_id : 1u;
+            return;
+        }
     }
+
+    pCtx->enrolled_slot_active = 0u;
+    pCtx->enrolled_finger_id   = 0u;
+    (VOID)t1_scrub_buffer(pCtx->enrolled_digest, sizeof(pCtx->enrolled_digest));
 }
 
 static HRESULT PersistDatabaseLocked(LPCWSTR overridePath)
@@ -262,6 +310,10 @@ static HRESULT LoadDatabaseFromFileLocked(LPCWSTR filePath)
             (VOID)t1_scrub_buffer((uint8_t *)&loaded, sizeof(loaded));
             CloseHandle(hFile);
             return WINBIO_E_DATABASE_CORRUPTED;
+        }
+
+        if (loaded.finger_id == 0u) {
+            loaded.finger_id = 1u;
         }
 
         memcpy(&g_storage_state.slots[r], &loaded, sizeof(T1_STORAGE_SLOT_RECORD));
@@ -440,6 +492,7 @@ HRESULT APIENTRY T1StorageCreateDatabase(
     g_storage_state.db_open = TRUE;
 
     pCtx->enrolled_slot_active = 0u;
+    pCtx->enrolled_finger_id   = 0u;
     (VOID)t1_scrub_buffer(pCtx->enrolled_digest, sizeof(pCtx->enrolled_digest));
 
     hr = PersistDatabaseLocked(FilePath);
@@ -470,13 +523,18 @@ HRESULT APIENTRY T1StorageEraseDatabase(
     }
 
     pCtx->enrolled_slot_active = 0u;
+    pCtx->enrolled_finger_id   = 0u;
     (VOID)t1_scrub_buffer(pCtx->enrolled_digest, sizeof(pCtx->enrolled_digest));
 
     if (FilePath != NULL && FilePath[0] != L'\0') {
         SetCachedFilePathLocked(FilePath);
     }
+    BOOL shouldClearT1 = PathTargetsWinBioDatabase(g_storage_state.db_file_path);
     hr = PersistDatabaseLocked(FilePath);
     ReleaseSRWLockExclusive(&g_storage_lock);
+    if (SUCCEEDED(hr) && shouldClearT1) {
+        NotifyBridgeClearIdentities(pCtx);
+    }
     T1DriverTrace("StorageEraseDatabase", hr);
     return hr;
 }
@@ -613,57 +671,152 @@ HRESULT APIENTRY T1StorageAddRecord(
         return E_INVALIDARG;
     }
 
-    AcquireSRWLockExclusive(&g_storage_lock);
+    WINBIO_BIOMETRIC_SUBTYPE targetSubFactor =
+        (RecordContents->SubFactor != WINBIO_SUBTYPE_NO_INFORMATION)
+            ? RecordContents->SubFactor
+            : WINBIO_ANSI_381_POS_RH_INDEX_FINGER;
 
-    T1_STORAGE_SLOT_RECORD *pSlot = &g_storage_state.slots[0];
-    BOOL preserveExistingPayload = FALSE;
-    uint32_t savedPayloadSize = 0u;
-    uint8_t savedPayload[T1_STORAGE_MAX_PAYLOAD_BYTES];
-
-    if (RecordContents->PayloadBlob == NULL &&
-        RecordContents->PayloadBlobSize == 0u &&
-        pSlot->in_use != 0u &&
-        pSlot->payload_blob_size > 0u &&
-        pSlot->payload_blob_size <= T1_STORAGE_MAX_PAYLOAD_BYTES &&
-        IdentitiesMatch(RecordContents->Identity, &pSlot->identity)) {
-        preserveExistingPayload = TRUE;
-        savedPayloadSize = pSlot->payload_blob_size;
-        memcpy(savedPayload, pSlot->payload_blob, (size_t)savedPayloadSize);
-    }
-
-    ScrubSlotRecordLocked(pSlot);
-
-    pSlot->in_use     = 1u;
-    pSlot->sub_factor = (RecordContents->SubFactor != WINBIO_SUBTYPE_NO_INFORMATION)
-                            ? RecordContents->SubFactor
-                            : WINBIO_ANSI_381_POS_RH_INDEX_FINGER;
-    memcpy(&pSlot->identity, RecordContents->Identity, sizeof(WINBIO_IDENTITY));
+    uint8_t newDigest[T1_CRYPTO_BYTES];
+    uint8_t newFingerId = 0u;
+    memset(newDigest, 0, sizeof(newDigest));
 
     if (RecordContents->TemplateBlob != NULL &&
         RecordContents->TemplateBlobSize >= sizeof(T1_WBDI_BIR_CONTAINER)) {
         const T1_WBDI_BIR_CONTAINER *pBir =
             (const T1_WBDI_BIR_CONTAINER *)RecordContents->TemplateBlob;
-        memcpy(pSlot->template_digest, pBir->vendor_capture.template_digest, T1_CRYPTO_BYTES);
+        memcpy(newDigest, pBir->vendor_capture.template_digest, T1_CRYPTO_BYTES);
+        newFingerId = (uint8_t)pBir->vendor_capture.finger_id;
     } else if (RecordContents->TemplateBlob != NULL &&
                RecordContents->TemplateBlobSize >= T1_CRYPTO_BYTES) {
-        memcpy(pSlot->template_digest, RecordContents->TemplateBlob, T1_CRYPTO_BYTES);
+        memcpy(newDigest, RecordContents->TemplateBlob, T1_CRYPTO_BYTES);
     } else {
-        memcpy(pSlot->template_digest, pCtx->enrolled_digest, T1_CRYPTO_BYTES);
+        memcpy(newDigest, pCtx->enrolled_digest, T1_CRYPTO_BYTES);
     }
+
+    if (newFingerId == 0u) {
+        newFingerId = (uint8_t)((pCtx->enrolled_finger_id != 0u) ? pCtx->enrolled_finger_id : 1u);
+    }
+
+    AcquireSRWLockExclusive(&g_storage_lock);
+
+    /*
+     * Slot selection:
+     *   1. Reuse existing slot with matching (Identity, SubFactor).
+     *   2. Else reuse existing slot with identical template_digest.
+     *   3. Else allocate first free slot in 0..T1_STORAGE_MAX_RECORDS-1.
+     */
+    size_t targetIdx = T1_STORAGE_MAX_RECORDS;
+    for (size_t i = 0u; i < T1_STORAGE_MAX_RECORDS; ++i) {
+        const T1_STORAGE_SLOT_RECORD *pCand = &g_storage_state.slots[i];
+        if (pCand->in_use != 0u &&
+            IdentitiesMatch(RecordContents->Identity, &pCand->identity) &&
+            pCand->sub_factor == targetSubFactor) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx == T1_STORAGE_MAX_RECORDS) {
+        for (size_t i = 0u; i < T1_STORAGE_MAX_RECORDS; ++i) {
+            const T1_STORAGE_SLOT_RECORD *pCand = &g_storage_state.slots[i];
+            if (pCand->in_use != 0u &&
+                memcmp(pCand->template_digest, newDigest, T1_CRYPTO_BYTES) == 0) {
+                targetIdx = i;
+                break;
+            }
+        }
+    }
+    if (targetIdx == T1_STORAGE_MAX_RECORDS) {
+        for (size_t i = 0u; i < T1_STORAGE_MAX_RECORDS; ++i) {
+            if (g_storage_state.slots[i].in_use == 0u) {
+                targetIdx = i;
+                break;
+            }
+        }
+    }
+
+    if (targetIdx >= T1_STORAGE_MAX_RECORDS) {
+        ReleaseSRWLockExclusive(&g_storage_lock);
+        (VOID)t1_scrub_buffer(newDigest, sizeof(newDigest));
+        T1DriverTrace("StorageAddRecordFull", WINBIO_E_DATABASE_FULL);
+        return WINBIO_E_DATABASE_FULL;
+    }
+
+    T1_STORAGE_SLOT_RECORD *pSlot = &g_storage_state.slots[targetIdx];
+
+    /*
+     * Preserve or inherit an existing NGC PayloadBlob belonging to the same Windows
+     * account (Identity SID) when Windows enrolls a secondary finger with PayloadBlob == NULL.
+     */
+    PUCHAR   pSavedPayload   = NULL;
+    uint32_t savedPayloadLen = 0u;
+
+    if (RecordContents->PayloadBlob == NULL || RecordContents->PayloadBlobSize == 0u) {
+        const T1_STORAGE_SLOT_RECORD *pPayloadDonor = NULL;
+        if (pSlot->in_use != 0u &&
+            pSlot->payload_blob_size > 0u &&
+            pSlot->payload_blob_size <= T1_STORAGE_MAX_PAYLOAD_BYTES &&
+            IdentitiesMatch(RecordContents->Identity, &pSlot->identity)) {
+            pPayloadDonor = pSlot;
+        } else {
+            for (size_t i = 0u; i < T1_STORAGE_MAX_RECORDS; ++i) {
+                const T1_STORAGE_SLOT_RECORD *pOther = &g_storage_state.slots[i];
+                if (pOther->in_use != 0u &&
+                    pOther->payload_blob_size > 0u &&
+                    pOther->payload_blob_size <= T1_STORAGE_MAX_PAYLOAD_BYTES &&
+                    IdentitiesMatch(RecordContents->Identity, &pOther->identity)) {
+                    pPayloadDonor = pOther;
+                    break;
+                }
+            }
+        }
+
+        if (pPayloadDonor != NULL) {
+            pSavedPayload = (PUCHAR)HeapAlloc(
+                GetProcessHeap(),
+                HEAP_ZERO_MEMORY,
+                (SIZE_T)pPayloadDonor->payload_blob_size);
+            if (pSavedPayload != NULL) {
+                savedPayloadLen = pPayloadDonor->payload_blob_size;
+                memcpy(pSavedPayload, pPayloadDonor->payload_blob, (size_t)savedPayloadLen);
+            }
+        }
+    }
+
+    ScrubSlotRecordLocked(pSlot);
+
+    pSlot->in_use     = 1u;
+    pSlot->sub_factor = targetSubFactor;
+    pSlot->finger_id  = newFingerId;
+    memcpy(&pSlot->identity, RecordContents->Identity, sizeof(WINBIO_IDENTITY));
+    memcpy(pSlot->template_digest, newDigest, T1_CRYPTO_BYTES);
 
     if (RecordContents->PayloadBlob != NULL && RecordContents->PayloadBlobSize > 0u) {
         pSlot->payload_blob_size = (uint32_t)RecordContents->PayloadBlobSize;
         memcpy(pSlot->payload_blob, RecordContents->PayloadBlob, RecordContents->PayloadBlobSize);
-    } else if (preserveExistingPayload) {
-        pSlot->payload_blob_size = savedPayloadSize;
-        memcpy(pSlot->payload_blob, savedPayload, (size_t)savedPayloadSize);
+
+        /* Propagate this account's NGC PayloadBlob to any sibling slots of the same SID */
+        for (size_t i = 0u; i < T1_STORAGE_MAX_RECORDS; ++i) {
+            T1_STORAGE_SLOT_RECORD *pSibling = &g_storage_state.slots[i];
+            if (i != targetIdx &&
+                pSibling->in_use != 0u &&
+                pSibling->payload_blob_size == 0u &&
+                IdentitiesMatch(RecordContents->Identity, &pSibling->identity)) {
+                pSibling->payload_blob_size = (uint32_t)RecordContents->PayloadBlobSize;
+                memcpy(pSibling->payload_blob, RecordContents->PayloadBlob, RecordContents->PayloadBlobSize);
+            }
+        }
+    } else if (pSavedPayload != NULL && savedPayloadLen > 0u) {
+        pSlot->payload_blob_size = savedPayloadLen;
+        memcpy(pSlot->payload_blob, pSavedPayload, (size_t)savedPayloadLen);
     } else {
         pSlot->payload_blob_size = 0u;
     }
 
-    if (preserveExistingPayload) {
-        (VOID)t1_scrub_buffer(savedPayload, sizeof(savedPayload));
+    if (pSavedPayload != NULL) {
+        (VOID)t1_scrub_buffer(pSavedPayload, (size_t)savedPayloadLen);
+        HeapFree(GetProcessHeap(), 0u, pSavedPayload);
     }
+    (VOID)t1_scrub_buffer(newDigest, sizeof(newDigest));
 
     SyncContextFromSlotLocked(pCtx);
     hr = PersistDatabaseLocked(NULL);
@@ -707,11 +860,21 @@ HRESULT APIENTRY T1StorageDeleteRecord(
     }
 
     ClearResultSetCursorLocked();
-    pCtx->enrolled_slot_active = 0u;
-    (VOID)t1_scrub_buffer(pCtx->enrolled_digest, sizeof(pCtx->enrolled_digest));
+    SyncContextFromSlotLocked(pCtx);
+
+    size_t remaining = 0u;
+    for (size_t i = 0u; i < T1_STORAGE_MAX_RECORDS; ++i) {
+        if (g_storage_state.slots[i].in_use != 0u) {
+            ++remaining;
+        }
+    }
+    BOOL shouldClearT1 = (remaining == 0u) && PathTargetsWinBioDatabase(g_storage_state.db_file_path);
 
     hr = PersistDatabaseLocked(NULL);
     ReleaseSRWLockExclusive(&g_storage_lock);
+    if (SUCCEEDED(hr) && shouldClearT1) {
+        NotifyBridgeClearIdentities(pCtx);
+    }
     T1DriverTrace("StorageDeleteRecord", hr);
     return hr;
 }

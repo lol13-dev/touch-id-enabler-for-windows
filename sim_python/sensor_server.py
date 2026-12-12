@@ -27,6 +27,7 @@ import logging
 import signal
 import struct
 import sys
+import threading
 import time
 import zlib
 from dataclasses import dataclass
@@ -74,6 +75,7 @@ CMD_GET_DEVICE_INFO: int = 0x0002
 CMD_CAPTURE_SAMPLE: int = 0x0003
 CMD_VERIFY_TOKEN: int = 0x0004
 CMD_CANCEL: int = 0x0005
+CMD_CLEAR_IDENTITIES: int = 0x0007
 
 # Response Opcodes (Server -> Client)
 RSP_PONG: int = 0x8001
@@ -363,6 +365,10 @@ class TouchIDSensorServer:
             rsp_payload = ACK_RSP_STRUCT.pack(seq, 0)
             return encode_packet(RSP_ACK, seq, STATUS_CANCELED, rsp_payload)
 
+        if cmd == CMD_CLEAR_IDENTITIES:
+            rsp_payload = ACK_RSP_STRUCT.pack(seq, 0)
+            return encode_packet(RSP_ACK, seq, STATUS_SUCCESS, rsp_payload)
+
         err_payload = ERROR_RSP_STRUCT.pack(cmd, 0)
         return encode_packet(RSP_ERROR, seq, STATUS_UNSUPPORTED_CMD, err_payload)
 
@@ -550,8 +556,21 @@ class TouchIDSensorServer:
                 len(response_bytes),
             )
 
+    def _run_client_worker(self, pipe_handle: int) -> None:
+        try:
+            self._serve_client_session(pipe_handle)
+            try:
+                win32pipe.DisconnectNamedPipe(pipe_handle)
+            except pywintypes.error:
+                pass
+        finally:
+            try:
+                win32api.CloseHandle(pipe_handle)
+            except pywintypes.error:
+                pass
+
     def serve_forever(self, single_session: bool = False) -> None:
-        """Main server accept loop."""
+        """Main server accept loop (concurrent pipe instances for out-of-band CMD_CANCEL)."""
         logging.info(
             "Starting TouchIDBridge Named Pipe Server on %s (default_mode=0x%02X)",
             self.pipe_name,
@@ -559,20 +578,29 @@ class TouchIDSensorServer:
         )
         while self.running:
             pipe_handle = self._create_pipe_instance()
+            connected = False
             try:
                 connected = self._wait_for_client(pipe_handle)
-                if not connected:
-                    break
-                self._serve_client_session(pipe_handle)
-                try:
-                    win32pipe.DisconnectNamedPipe(pipe_handle)
-                except pywintypes.error:
-                    pass
-                if single_session:
-                    logging.info("Single-session mode completed; shutting down.")
-                    break
-            finally:
+            except Exception:
                 win32api.CloseHandle(pipe_handle)
+                raise
+
+            if not connected:
+                win32api.CloseHandle(pipe_handle)
+                break
+
+            if single_session:
+                self._run_client_worker(pipe_handle)
+                logging.info("Single-session mode completed; shutting down.")
+                break
+
+            t = threading.Thread(
+                target=self._run_client_worker,
+                args=(pipe_handle,),
+                name="t1-pipe-client",
+                daemon=True,
+            )
+            t.start()
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

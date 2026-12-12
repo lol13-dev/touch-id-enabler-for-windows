@@ -80,6 +80,7 @@ static HRESULT BuildBirContainerFromCapture(
 
 static HRESULT ExecuteBridgeCapture(
     T1_PIPELINE_CONTEXT  *pCtx,
+    WINBIO_BIR_PURPOSE    purpose,
     PWINBIO_REJECT_DETAIL pOutRejectDetail)
 {
     if (pCtx == NULL) {
@@ -102,7 +103,7 @@ static HRESULT ExecuteBridgeCapture(
     HRESULT hr = T1PipeTransportCaptureSample(
         pCtx->transport,
         seqId,
-        pCtx->default_sim_mode,
+        ((purpose == WINBIO_PURPOSE_ENROLL || T1EngineIsEnrollmentInProgress()) ? T1_SIM_MODE_ENROLL : pCtx->default_sim_mode),
         &rspHeader,
         &captureRsp);
 
@@ -133,7 +134,10 @@ static HRESULT ExecuteBridgeCapture(
         return S_OK;
     }
 
-    pCtx->sensor_state = (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT))
+    pCtx->sensor_state = (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
+                          hr == WINBIO_E_CANCELED ||
+                          hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ||
+                          hr == HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED))
                              ? T1_SENSOR_STATE_READY
                              : T1_SENSOR_STATE_ERROR;
     T1DriverRecordCaptureOutcome(hr, FALSE);
@@ -171,6 +175,130 @@ HRESULT APIENTRY T1SensorAttach(PWINBIO_PIPELINE Pipeline)
     return S_OK;
 }
 
+#ifndef WINBIO_E_CANCELED
+#define WINBIO_E_CANCELED ((HRESULT)0x80098002L)
+#endif
+
+typedef struct T1_ASYNC_CAPTURE_STATE {
+    SRWLOCK              lock;
+    HANDLE               worker_thread;
+    T1_PIPELINE_CONTEXT *ctx;
+    volatile LONG        active;
+    volatile LONG        cancel_requested;
+    HRESULT              result_hr;
+    WINBIO_REJECT_DETAIL reject_detail;
+    WINBIO_BIR_PURPOSE   purpose;
+} T1_ASYNC_CAPTURE_STATE;
+
+static T1_ASYNC_CAPTURE_STATE g_async_capture = {
+    SRWLOCK_INIT,
+    NULL,
+    NULL,
+    0,
+    0,
+    S_OK,
+    0u,
+    WINBIO_PURPOSE_VERIFY
+};
+
+static DWORD WINAPI AsyncCaptureThreadProc(LPVOID lpParam)
+{
+    T1_PIPELINE_CONTEXT *pCtx = (T1_PIPELINE_CONTEXT *)lpParam;
+    WINBIO_REJECT_DETAIL rejectDetail = 0u;
+
+    T1DriverRecordRequest();
+    AcquireSRWLockExclusive(&g_async_capture.lock);
+    WINBIO_BIR_PURPOSE capturePurpose = g_async_capture.purpose;
+    ReleaseSRWLockExclusive(&g_async_capture.lock);
+    HRESULT hr = ExecuteBridgeCapture(pCtx, capturePurpose, &rejectDetail);
+
+    if (InterlockedCompareExchange(&g_async_capture.cancel_requested, 0, 0) != 0 ||
+        hr == WINBIO_E_CANCELED ||
+        hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ||
+        hr == HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)) {
+        T1DriverClearCaptureState(pCtx);
+        pCtx->sensor_state = T1_SENSOR_STATE_READY;
+        hr = WINBIO_E_CANCELED;
+        rejectDetail = 0u;
+    }
+
+    AcquireSRWLockExclusive(&g_async_capture.lock);
+    g_async_capture.result_hr     = hr;
+    g_async_capture.reject_detail = rejectDetail;
+    ReleaseSRWLockExclusive(&g_async_capture.lock);
+
+    if (pCtx->capture_overlapped.hEvent != NULL) {
+        (VOID)SetEvent(pCtx->capture_overlapped.hEvent);
+    }
+    return 0u;
+}
+
+static BOOL AbortAndJoinAsyncCapture(T1_PIPELINE_CONTEXT *pCtx, BOOL sendCancel)
+{
+    HANDLE hDupThread = NULL;
+    BOOL   isTarget   = FALSE;
+
+    AcquireSRWLockExclusive(&g_async_capture.lock);
+    if (g_async_capture.active != 0 &&
+        (pCtx == NULL || g_async_capture.ctx == pCtx)) {
+        isTarget = TRUE;
+        InterlockedExchange(&g_async_capture.cancel_requested, 1);
+        if (g_async_capture.worker_thread != NULL) {
+            (VOID)DuplicateHandle(
+                GetCurrentProcess(),
+                g_async_capture.worker_thread,
+                GetCurrentProcess(),
+                &hDupThread,
+                0u,
+                FALSE,
+                DUPLICATE_SAME_ACCESS);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_async_capture.lock);
+
+    if (!isTarget) {
+        return FALSE;
+    }
+
+    if (sendCancel && pCtx != NULL && pCtx->transport != NULL) {
+        uint32_t seqId = T1DriverNextSequenceId(pCtx);
+        T1AckResponse ackRsp;
+        memset(&ackRsp, 0, sizeof(ackRsp));
+        (VOID)T1PipeTransportCancelOutOfBand(pCtx->transport, seqId, &ackRsp);
+    }
+
+    if (hDupThread != NULL) {
+        DWORD waitRc = WaitForSingleObject(hDupThread, 2000u);
+        if (waitRc == WAIT_TIMEOUT) {
+            (VOID)CancelSynchronousIo(hDupThread);
+            (VOID)WaitForSingleObject(hDupThread, 1000u);
+        }
+        (VOID)CloseHandle(hDupThread);
+    }
+
+    return TRUE;
+}
+
+static VOID CleanupAsyncCaptureHandle(T1_PIPELINE_CONTEXT *pCtx)
+{
+    HANDLE hThread = NULL;
+
+    AcquireSRWLockExclusive(&g_async_capture.lock);
+    if (g_async_capture.active != 0 &&
+        (pCtx == NULL || g_async_capture.ctx == pCtx)) {
+        hThread                       = g_async_capture.worker_thread;
+        g_async_capture.worker_thread = NULL;
+        g_async_capture.active        = 0;
+        g_async_capture.ctx           = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_async_capture.lock);
+
+    if (hThread != NULL) {
+        (VOID)WaitForSingleObject(hThread, 2000u);
+        (VOID)CloseHandle(hThread);
+    }
+}
+
 HRESULT APIENTRY T1SensorDetach(PWINBIO_PIPELINE Pipeline)
 {
     if (Pipeline == NULL) {
@@ -179,6 +307,11 @@ HRESULT APIENTRY T1SensorDetach(PWINBIO_PIPELINE Pipeline)
 
     T1_PIPELINE_CONTEXT *pCtx = (T1_PIPELINE_CONTEXT *)Pipeline->SensorContext;
     Pipeline->SensorContext = NULL;
+
+    if (T1DriverValidatePipelineContext(pCtx)) {
+        (VOID)AbortAndJoinAsyncCapture(pCtx, TRUE);
+        CleanupAsyncCaptureHandle(pCtx);
+    }
 
     if (T1DriverValidatePipelineContext(pCtx) &&
         Pipeline->EngineContext != (PWINIBIO_ENGINE_CONTEXT)pCtx &&
@@ -241,6 +374,9 @@ HRESULT APIENTRY T1SensorReset(PWINBIO_PIPELINE Pipeline)
     if (FAILED(hr)) {
         return hr;
     }
+
+    (VOID)AbortAndJoinAsyncCapture(pCtx, TRUE);
+    CleanupAsyncCaptureHandle(pCtx);
 
     T1DriverClearCaptureState(pCtx);
     if (pCtx->capture_overlapped.hEvent != NULL) {
@@ -326,6 +462,9 @@ HRESULT APIENTRY T1SensorStartCapture(
         return hr;
     }
 
+    (VOID)AbortAndJoinAsyncCapture(pCtx, TRUE);
+    CleanupAsyncCaptureHandle(pCtx);
+
     if (pCtx->capture_overlapped.hEvent == NULL) {
         pCtx->capture_overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (pCtx->capture_overlapped.hEvent == NULL) {
@@ -337,28 +476,30 @@ HRESULT APIENTRY T1SensorStartCapture(
 
     pCtx->capture_overlapped.Internal     = 0u;
     pCtx->capture_overlapped.InternalHigh = 0u;
+    pCtx->reserved                       &= 0x0000FFFFu;
 
-    T1DriverRecordRequest();
-    WINBIO_REJECT_DETAIL rejectDetail = 0u;
-    hr = ExecuteBridgeCapture(pCtx, &rejectDetail);
+    AcquireSRWLockExclusive(&g_async_capture.lock);
+    g_async_capture.ctx              = pCtx;
+    g_async_capture.active           = 1;
+    g_async_capture.cancel_requested = 0;
+    g_async_capture.result_hr        = E_PENDING;
+    g_async_capture.reject_detail    = 0u;
+    g_async_capture.purpose          = Purpose;
+    g_async_capture.worker_thread    = NULL;
 
-    /*
-     * Store rejectDetail in high 16 bits of reserved when capture was rejected
-     * for poor quality so FinishCapture can report it cleanly per WBF semantics.
-     */
-    if (hr == WINBIO_E_BAD_CAPTURE) {
-        pCtx->reserved = (pCtx->reserved & 0x0000FFFFu) | ((uint32_t)rejectDetail << 16u);
-        (VOID)SetEvent(pCtx->capture_overlapped.hEvent);
-        *Overlapped = &pCtx->capture_overlapped;
-        return S_OK;
+    HANDLE hThread = CreateThread(NULL, 0u, AsyncCaptureThreadProc, pCtx, 0u, NULL);
+    if (hThread == NULL) {
+        DWORD err = GetLastError();
+        g_async_capture.active = 0;
+        g_async_capture.ctx    = NULL;
+        ReleaseSRWLockExclusive(&g_async_capture.lock);
+        return HRESULT_FROM_WIN32(err);
     }
+    g_async_capture.worker_thread = hThread;
+    ReleaseSRWLockExclusive(&g_async_capture.lock);
 
-    pCtx->reserved &= 0x0000FFFFu;
-    if (SUCCEEDED(hr)) {
-        (VOID)SetEvent(pCtx->capture_overlapped.hEvent);
-        *Overlapped = &pCtx->capture_overlapped;
-    }
-    return hr;
+    *Overlapped = &pCtx->capture_overlapped;
+    return S_OK;
 }
 
 HRESULT APIENTRY T1SensorFinishCapture(
@@ -377,6 +518,42 @@ HRESULT APIENTRY T1SensorFinishCapture(
         return hr;
     }
 
+    HANDLE hThread  = NULL;
+    BOOL   hadAsync = FALSE;
+
+    AcquireSRWLockExclusive(&g_async_capture.lock);
+    if (g_async_capture.active != 0 && g_async_capture.ctx == pCtx) {
+        hadAsync                      = TRUE;
+        hThread                       = g_async_capture.worker_thread;
+        g_async_capture.worker_thread = NULL;
+        g_async_capture.active        = 0;
+        g_async_capture.ctx           = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_async_capture.lock);
+
+    if (hadAsync) {
+        if (hThread != NULL) {
+            (VOID)WaitForSingleObject(hThread, INFINITE);
+            (VOID)CloseHandle(hThread);
+        }
+
+        if (pCtx->capture_overlapped.hEvent != NULL) {
+            (VOID)ResetEvent(pCtx->capture_overlapped.hEvent);
+        }
+
+        AcquireSRWLockExclusive(&g_async_capture.lock);
+        hr            = g_async_capture.result_hr;
+        *RejectDetail = g_async_capture.reject_detail;
+        g_async_capture.result_hr     = S_OK;
+        g_async_capture.reject_detail = 0u;
+        ReleaseSRWLockExclusive(&g_async_capture.lock);
+
+        if (SUCCEEDED(hr)) {
+            pCtx->sensor_state = T1_SENSOR_STATE_READY;
+        }
+        return hr;
+    }
+
     if (pCtx->capture_overlapped.hEvent != NULL) {
         (VOID)ResetEvent(pCtx->capture_overlapped.hEvent);
     }
@@ -392,7 +569,7 @@ HRESULT APIENTRY T1SensorFinishCapture(
     /* Support direct FinishCapture calls even if StartCapture was not called separately */
     if (pCtx->has_valid_capture == 0u) {
         T1DriverRecordRequest();
-        hr = ExecuteBridgeCapture(pCtx, RejectDetail);
+        hr = ExecuteBridgeCapture(pCtx, WINBIO_PURPOSE_VERIFY, RejectDetail);
         if (FAILED(hr)) {
             return hr;
         }
@@ -430,7 +607,7 @@ HRESULT APIENTRY T1SensorExportSensorData(
 
     return BuildBirContainerFromCapture(
         &pCtx->last_capture,
-        WINBIO_PURPOSE_VERIFY,
+        ((g_async_capture.purpose == WINBIO_PURPOSE_ENROLL || T1EngineIsEnrollmentInProgress()) ? WINBIO_PURPOSE_ENROLL : WINBIO_PURPOSE_VERIFY),
         subtype,
         SampleBuffer,
         SampleSize);
@@ -445,15 +622,18 @@ HRESULT APIENTRY T1SensorCancel(PWINBIO_PIPELINE Pipeline)
     }
 
     T1DriverRecordRequest();
-    uint32_t seqId = T1DriverNextSequenceId(pCtx);
 
-    T1AckResponse ackRsp;
-    memset(&ackRsp, 0, sizeof(ackRsp));
+    BOOL abortedAsync = AbortAndJoinAsyncCapture(pCtx, TRUE);
+    if (!abortedAsync && pCtx->transport != NULL) {
+        uint32_t seqId = T1DriverNextSequenceId(pCtx);
+        T1AckResponse ackRsp;
+        memset(&ackRsp, 0, sizeof(ackRsp));
+        (VOID)T1PipeTransportCancel(pCtx->transport, seqId, &ackRsp);
+    }
 
-    hr = T1PipeTransportCancel(pCtx->transport, seqId, &ackRsp);
     T1DriverClearCaptureState(pCtx);
     pCtx->sensor_state = T1_SENSOR_STATE_READY;
-    return hr;
+    return S_OK;
 }
 
 HRESULT APIENTRY T1SensorPushDataToEngine(
@@ -540,7 +720,7 @@ HRESULT APIENTRY T1SensorControlUnit(
         }
         uint32_t newMode = 0u;
         memcpy(&newMode, SendBuffer, sizeof(uint32_t));
-        if (newMode > T1_SIM_MODE_TIMEOUT) {
+        if (newMode > T1_SIM_MODE_ENROLL) {
             return E_INVALIDARG;
         }
         pCtx->default_sim_mode = newMode;
