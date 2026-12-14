@@ -569,38 +569,46 @@ class TouchIDSensorServer:
             except pywintypes.error:
                 pass
 
+    def _serve_and_close_session(self, pipe_handle: int) -> None:
+        try:
+            self._serve_client_session(pipe_handle)
+        finally:
+            try:
+                win32pipe.DisconnectNamedPipe(pipe_handle)
+            except Exception:
+                pass
+            try:
+                win32api.CloseHandle(pipe_handle)
+            except Exception:
+                pass
+
     def serve_forever(self, single_session: bool = False) -> None:
-        """Main server accept loop (concurrent pipe instances for out-of-band CMD_CANCEL)."""
+        """Accepts Named Pipe clients concurrently so out-of-band CMD_CANCEL never blocks."""
         logging.info(
-            "Starting TouchIDBridge Named Pipe Server on %s (default_mode=0x%02X)",
+            "TouchIDSensorServer listening on %s (default_mode=0x%02X, multi_client=%s)",
             self.pipe_name,
             self.default_sim_mode,
+            not single_session,
         )
         while self.running:
             pipe_handle = self._create_pipe_instance()
-            connected = False
-            try:
-                connected = self._wait_for_client(pipe_handle)
-            except Exception:
-                win32api.CloseHandle(pipe_handle)
-                raise
-
-            if not connected:
-                win32api.CloseHandle(pipe_handle)
-                break
+            if not self._wait_for_client(pipe_handle):
+                try:
+                    win32api.CloseHandle(pipe_handle)
+                except Exception:
+                    pass
+                continue
 
             if single_session:
-                self._run_client_worker(pipe_handle)
-                logging.info("Single-session mode completed; shutting down.")
+                self._serve_and_close_session(pipe_handle)
                 break
 
-            t = threading.Thread(
-                target=self._run_client_worker,
+            threading.Thread(
+                target=self._serve_and_close_session,
                 args=(pipe_handle,),
                 name="t1-pipe-client",
                 daemon=True,
-            )
-            t.start()
+            ).start()
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
