@@ -147,7 +147,7 @@ static VOID SyncContextFromSlotLocked(T1_PIPELINE_CONTEXT *pCtx)
         if (pSlot->in_use != 0u) {
             memcpy(pCtx->enrolled_digest, pSlot->template_digest, T1_CRYPTO_BYTES);
             pCtx->enrolled_slot_active = 1u;
-            pCtx->enrolled_finger_id   = (pSlot->finger_id != 0u) ? pSlot->finger_id : 1u;
+            pCtx->enrolled_finger_id   = (pSlot->finger_id != 0u) ? pSlot->finger_id : (uint32_t)(i + 1u);
             return;
         }
     }
