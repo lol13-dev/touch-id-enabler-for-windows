@@ -21,3 +21,13 @@ deploy/package/
 *.bak*
 
 backups/
+
+.vscode/
+backup_*/
+t1_state_backup_*/
+*.txt
+
+*.h264
+driver_c17/build_mfcam/
+deploy/package/backup_0.9.4_camera/
+*.old*
