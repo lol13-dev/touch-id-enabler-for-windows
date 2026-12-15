@@ -31,3 +31,5 @@ t1_state_backup_*/
 driver_c17/build_mfcam/
 deploy/package/backup_0.9.4_camera/
 *.old*
+
+capture_frame.png
