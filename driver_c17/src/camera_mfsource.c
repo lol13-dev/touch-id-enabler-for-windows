@@ -35,6 +35,12 @@ DEFINE_GUID(CLSID_T1_CMSH264DecoderMFT,
 DEFINE_GUID(T1_MF_LOW_LATENCY,
     0x9c27891a, 0xed7a, 0x40e1, 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee);
 
+DEFINE_GUID(T1_IID_ICodecAPI,
+    0x901db4c7, 0x31ce, 0x41a2, 0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda);
+
+DEFINE_GUID(T1_CODECAPI_AVDecNumWorkerThreads,
+    0x9561c3e8, 0xea9e, 0x4435, 0x9b, 0x1e, 0xa9, 0x3e, 0x69, 0x18, 0x94, 0xd8);
+
 DEFINE_GUID(T1_IID_IKsControl,
     0x28f54685, 0x06fd, 0x11d2, 0xb2, 0x7a, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96);
 
@@ -56,12 +62,6 @@ DEFINE_GUID(T1_MF_DEVICESTREAM_FRAMESERVER_SHARED,
 DEFINE_GUID(T1_MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES,
     0x17145fd1, 0x1b2b, 0x423c, 0x80, 0x01, 0x2b, 0x68, 0x33, 0xed, 0x35, 0x88);
 
-DEFINE_GUID(T1_IID_ICodecAPI,
-    0x901db4c7, 0x31ce, 0x41a2, 0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda);
-
-DEFINE_GUID(T1_CODECAPI_AVDecNumWorkerThreads,
-    0x9561c3e8, 0xea9e, 0x4435, 0x9b, 0x1e, 0xa9, 0x3e, 0x69, 0x18, 0x94, 0xd8);
-
 #define T1_MF_CLSID_STR    L"{91A274E1-05AC-8600-0003-543143414D03}"
 #define T1_LOG_PATH        L"C:\\ProgramData\\T1TouchIDBridge\\camera\\mfsource.log"
 #define UVC_SET_CUR        0x01
@@ -70,6 +70,7 @@ DEFINE_GUID(T1_CODECAPI_AVDecNumWorkerThreads,
 #define VS_COMMIT_CONTROL  0x0200
 #define EP_VIDEO_IN        0x81
 #define TOKEN_QUEUE_CAP    64
+#define AU_RING_CAP        16
 
 #pragma pack(push, 1)
 typedef struct _UVC_STREAM_CTRL_15 {
@@ -98,7 +99,7 @@ typedef struct _UVC_STREAM_CTRL_15 {
 } UVC_STREAM_CTRL_15;
 #pragma pack(pop)
 
-/* Complete 6-slot C++ compatible IKsControl vtable (SDK ksproxy.h C struct omits IUnknown) */
+/* Complete 6-slot C++ compatible IKsControl vtable */
 typedef struct _T1IKsControlVtbl {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(IKsControl *This, REFIID riid, void **ppvObject);
     ULONG   (STDMETHODCALLTYPE *AddRef)(IKsControl *This);
@@ -134,18 +135,6 @@ static void CamLog(const char *fmt, ...) {
         WriteFile(hf, line, (DWORD)len, &written, NULL);
         CloseHandle(hf);
     }
-}
-
-static void LogGuidCall(const char *who, REFIID riid) {
-    wchar_t wguid[64] = {0};
-    StringFromGUID2(riid, wguid, 64);
-    CamLog("%s: %ls", who, wguid);
-}
-
-static void LogMissingIid(const char *who, REFIID riid) {
-    wchar_t wguid[64] = {0};
-    StringFromGUID2(riid, wguid, 64);
-    CamLog("%s: E_NOINTERFACE for %ls", who, wguid);
 }
 
 /* Forward declarations */
@@ -202,6 +191,107 @@ struct _T1MFSource {
     HANDLE                      workerThread;
     HANDLE                      stopEvent;
 };
+
+/* =========================================================================
+ * Thread-Safe H.264 Access Unit Ring Queue (Decouples USB Read from Decode)
+ * ========================================================================= */
+typedef struct _T1AuPacket {
+    uint8_t *data;
+    size_t   len;
+    LONGLONG captureTs;
+    BOOL     discontinuity;
+} T1AuPacket;
+
+typedef struct _T1AuQueue {
+    CRITICAL_SECTION lock;
+    HANDLE           semReady;
+    T1AuPacket       slots[AU_RING_CAP];
+    size_t           head;
+    size_t           tail;
+    size_t           count;
+    BOOL             stopped;
+    volatile LONG    errDrops;
+    volatile LONG    truncDrops;
+    volatile LONG    ringDrops;
+    volatile LONG    idrResyncs;
+} T1AuQueue;
+
+static BOOL AuQueue_Init(T1AuQueue *q) {
+    ZeroMemory(q, sizeof(*q));
+    InitializeCriticalSection(&q->lock);
+    q->semReady = CreateSemaphoreW(NULL, 0, AU_RING_CAP, NULL);
+    if (!q->semReady) {
+        DeleteCriticalSection(&q->lock);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void AuQueue_Stop(T1AuQueue *q) {
+    EnterCriticalSection(&q->lock);
+    q->stopped = TRUE;
+    LeaveCriticalSection(&q->lock);
+}
+
+static BOOL AuQueue_Push(T1AuQueue *q, const uint8_t *data, size_t len, LONGLONG ts, BOOL discontinuity) {
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) {
+        InterlockedIncrement(&q->ringDrops);
+        return FALSE;
+    }
+    memcpy(copy, data, len);
+
+    EnterCriticalSection(&q->lock);
+    if (q->stopped || q->count >= AU_RING_CAP) {
+        if (!q->stopped) {
+            InterlockedIncrement(&q->ringDrops);
+        }
+        LeaveCriticalSection(&q->lock);
+        free(copy);
+        return FALSE;
+    }
+
+    q->slots[q->tail].data          = copy;
+    q->slots[q->tail].len           = len;
+    q->slots[q->tail].captureTs     = ts;
+    q->slots[q->tail].discontinuity = discontinuity;
+    q->tail = (q->tail + 1) % AU_RING_CAP;
+    q->count++;
+    LeaveCriticalSection(&q->lock);
+
+    ReleaseSemaphore(q->semReady, 1, NULL);
+    return TRUE;
+}
+
+static BOOL AuQueue_Pop(T1AuQueue *q, T1AuPacket *outPkt) {
+    BOOL got = FALSE;
+    EnterCriticalSection(&q->lock);
+    if (q->count > 0) {
+        *outPkt = q->slots[q->head];
+        ZeroMemory(&q->slots[q->head], sizeof(T1AuPacket));
+        q->head = (q->head + 1) % AU_RING_CAP;
+        q->count--;
+        got = TRUE;
+    }
+    LeaveCriticalSection(&q->lock);
+    return got;
+}
+
+static void AuQueue_Destroy(T1AuQueue *q) {
+    EnterCriticalSection(&q->lock);
+    while (q->count > 0) {
+        free(q->slots[q->head].data);
+        ZeroMemory(&q->slots[q->head], sizeof(T1AuPacket));
+        q->head = (q->head + 1) % AU_RING_CAP;
+        q->count--;
+    }
+    LeaveCriticalSection(&q->lock);
+    if (q->semReady) {
+        CloseHandle(q->semReady);
+        q->semReady = NULL;
+    }
+    DeleteCriticalSection(&q->lock);
+}
 
 /* =========================================================================
  * WinUSB + UVC 1.5 Helpers
@@ -352,7 +442,7 @@ static BOOL Stream_PopToken(T1MFStream *s, IUnknown **outTok) {
     return got;
 }
 
-static void DeliverDecodedNv12Sample(T1MFSource *src, IMFSample *decoded, int w, int h, int srcStride, LONGLONG frameNum, int burstDropped) {
+static void DeliverDecodedNv12Sample(T1MFSource *src, IMFSample *decoded, int w, int h, int srcStride, LONGLONG frameNum, int burstDropped, const T1AuQueue *q) {
     IUnknown *tok = NULL;
     if (!Stream_PopToken(src->stream, &tok)) {
         return;
@@ -417,8 +507,9 @@ static void DeliverDecodedNv12Sample(T1MFSource *src, IMFSample *decoded, int w,
                     IMFMediaEventQueue_QueueEventParamUnk(
                         src->stream->eventQueue, MEMediaSample, &GUID_NULL, S_OK, (IUnknown *)outSample);
                     if (frameNum <= 5 || (frameNum % 90) == 0) {
-                        CamLog("Delivered NV12 frame #%lld (%dx%d, decode_ms=%lld, burst_drop=%d)",
-                               frameNum, w, h, decodeMs, burstDropped);
+                        CamLog("Delivered NV12 frame #%lld (%dx%d, decode_ms=%lld, burst_drop=%d, usb_err=%ld, trunc=%ld, ring=%ld, resync=%ld)",
+                               frameNum, w, h, decodeMs, burstDropped,
+                               q->errDrops, q->truncDrops, q->ringDrops, q->idrResyncs);
                     }
                     IMFSample_Release(outSample);
                 }
@@ -431,55 +522,39 @@ static void DeliverDecodedNv12Sample(T1MFSource *src, IMFSample *decoded, int w,
     IMFMediaBuffer_Release(inBuf);
     if (tok) IUnknown_Release(tok);
 }
-static void LogH264NalSummary(const uint8_t *au, size_t len, int auIdx) {
-    char types[128];
-    int pos = 0;
-    types[0] = '\0';
+
+/* =========================================================================
+ * H.264 NAL Inspection & SPS VUI Zero-Reorder Patcher
+ * ========================================================================= */
+static BOOL AuStartsWithStartCode(const uint8_t *au, size_t len) {
+    if (len < 4) return FALSE;
+    if (au[0] == 0 && au[1] == 0 && au[2] == 1) return TRUE;
+    if (len >= 5 && au[0] == 0 && au[1] == 0 && au[2] == 0 && au[3] == 1) return TRUE;
+    return FALSE;
+}
+
+static BOOL AuContainsIdr(const uint8_t *au, size_t len) {
     size_t i = 0;
     while (i + 3 < len) {
-        size_t scLen = 0;
-        if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1) {
-            scLen = 3;
-        } else if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && au[i + 3] == 1) {
-            scLen = 4;
-        }
-        if (scLen > 0) {
-            size_t nalStart = i + scLen;
-            if (nalStart < len) {
-                uint8_t nalType = au[nalStart] & 0x1Fu;
-                if (pos < (int)sizeof(types) - 8) {
-                    int n = snprintf(types + pos, sizeof(types) - (size_t)pos, "%s%u", pos ? "," : "", (unsigned)nalType);
-                    if (n > 0) pos += n;
-                }
-                if (nalType == 7) {
-                    size_t nalEnd = nalStart + 1;
-                    while (nalEnd + 2 < len) {
-                        if (au[nalEnd] == 0 && au[nalEnd + 1] == 0 &&
-                            (au[nalEnd + 2] == 1 || (nalEnd + 3 < len && au[nalEnd + 2] == 0 && au[nalEnd + 3] == 1))) {
-                            break;
-                        }
-                        nalEnd++;
-                    }
-                    if (nalEnd + 2 >= len) nalEnd = len;
-                    size_t spsLen = nalEnd - nalStart;
-                    char hex[160];
-                    int hpos = 0;
-                    hex[0] = '\0';
-                    size_t dumpLen = spsLen < 48 ? spsLen : 48;
-                    for (size_t k = 0; k < dumpLen && hpos < (int)sizeof(hex) - 3; k++) {
-                        int n = snprintf(hex + hpos, sizeof(hex) - (size_t)hpos, "%02X", au[nalStart + k]);
-                        if (n > 0) hpos += n;
-                    }
-                    CamLog("H264 SPS (len=%zu): %s", spsLen, hex);
-                }
+        if (au[i] == 0 && au[i + 1] == 0) {
+            size_t scLen = 0;
+            if (au[i + 2] == 1) {
+                scLen = 3;
+            } else if (au[i + 2] == 0 && i + 4 < len && au[i + 3] == 1) {
+                scLen = 4;
             }
-            i = nalStart + 1;
-        } else {
-            i++;
+            if (scLen > 0) {
+                uint8_t nalType = au[i + scLen] & 0x1Fu;
+                if (nalType == 5) return TRUE;
+                i += scLen + 1;
+                continue;
+            }
         }
+        i++;
     }
-    CamLog("H264 AU #%d (len=%zu) NALs=[%s]", auIdx, len, types);
+    return FALSE;
 }
+
 static size_t RewriteHighProfileSpsZeroReorder(const uint8_t *sps, size_t spsLen, uint8_t *out, size_t outCap) {
     if (spsLen < 12 || spsLen > 64 || sps[1] != 0x64 || outCap < spsLen + 16) {
         return 0;
@@ -620,8 +695,145 @@ static size_t PatchAuSpsZeroReorder(const uint8_t *au, size_t auLen, uint8_t **p
     }
     return outPos;
 }
+
 /* =========================================================================
- * Background Capture & H.264 -> NV12 Worker Thread
+ * Dedicated High-Priority USB Bulk IN Reader Thread
+ * ========================================================================= */
+typedef struct _T1UsbReaderContext {
+    WINUSB_INTERFACE_HANDLE hMi01;
+    HANDLE                  stopEvents[2];
+    DWORD                   usbBufCap;
+    T1AuQueue              *queue;
+} T1UsbReaderContext;
+
+static DWORD WINAPI CameraUsbReaderProc(LPVOID param) {
+    T1UsbReaderContext *ctx = (T1UsbReaderContext *)param;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    uint8_t *usbBuf = (uint8_t *)malloc(ctx->usbBufCap);
+    size_t auCap = 524288;
+    uint8_t *auBuf = (uint8_t *)malloc(auCap);
+    size_t auLen = 0;
+    if (!usbBuf || !auBuf) {
+        free(usbBuf);
+        free(auBuf);
+        return 1;
+    }
+
+    int curFid = -1;
+    BOOL curCorrupt = FALSE;
+    BOOL needIdr = TRUE;
+    BOOL hadDrop = FALSE;
+
+    while (WaitForMultipleObjects(2, ctx->stopEvents, FALSE, 0) == WAIT_TIMEOUT) {
+        ULONG rx = 0;
+        if (!WinUsb_ReadPipe(ctx->hMi01, EP_VIDEO_IN, usbBuf, ctx->usbBufCap, &rx, NULL)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_SEM_TIMEOUT) continue;
+            CamLog("CameraUsbReaderProc: WinUsb_ReadPipe ended err=%lu", err);
+            break;
+        }
+        if (rx < 2) continue;
+
+        uint8_t hlen  = usbBuf[0];
+        uint8_t hinfo = usbBuf[1];
+        if (hlen < 2 || hlen > rx) {
+            curCorrupt = TRUE;
+            auLen = 0;
+            needIdr = TRUE;
+            hadDrop = TRUE;
+            InterlockedIncrement(&ctx->queue->errDrops);
+            continue;
+        }
+
+        int fid    = hinfo & 0x01;
+        int eof    = (hinfo >> 1) & 0x01;
+        int errBit = (hinfo >> 6) & 0x01;
+
+        /* FID toggled while previous AU had no EOF -> discard truncated previous AU and resync on IDR */
+        if (curFid != -1 && fid != curFid) {
+            if (auLen > 0) {
+                InterlockedIncrement(&ctx->queue->truncDrops);
+                auLen = 0;
+                needIdr = TRUE;
+                hadDrop = TRUE;
+            }
+            curCorrupt = FALSE;
+        }
+        curFid = fid;
+
+        if (errBit) {
+            curCorrupt = TRUE;
+            auLen = 0;
+            needIdr = TRUE;
+            hadDrop = TRUE;
+            InterlockedIncrement(&ctx->queue->errDrops);
+            if (eof) {
+                curFid = -1;
+                curCorrupt = FALSE;
+            }
+            continue;
+        }
+
+        size_t payLen = rx - hlen;
+        if (!curCorrupt && payLen > 0) {
+            if (auLen + payLen > auCap) {
+                size_t newCap = (auLen + payLen) * 2;
+                uint8_t *nb = (uint8_t *)realloc(auBuf, newCap);
+                if (!nb) {
+                    curCorrupt = TRUE;
+                    auLen = 0;
+                    needIdr = TRUE;
+                    hadDrop = TRUE;
+                } else {
+                    auBuf = nb;
+                    auCap = newCap;
+                }
+            }
+            if (!curCorrupt) {
+                memcpy(auBuf + auLen, usbBuf + hlen, payLen);
+                auLen += payLen;
+            }
+        }
+
+        if (eof) {
+            if (!curCorrupt && AuStartsWithStartCode(auBuf, auLen)) {
+                BOOL isIdr = AuContainsIdr(auBuf, auLen);
+                if (needIdr) {
+                    if (isIdr) {
+                        needIdr = FALSE;
+                        if (hadDrop) {
+                            InterlockedIncrement(&ctx->queue->idrResyncs);
+                        }
+                    }
+                }
+                if (!needIdr) {
+                    BOOL disc = hadDrop;
+                    if (AuQueue_Push(ctx->queue, auBuf, auLen, MFGetSystemTime(), disc)) {
+                        hadDrop = FALSE;
+                    } else {
+                        needIdr = TRUE;
+                        hadDrop = TRUE;
+                    }
+                }
+            } else if (!curCorrupt && auLen > 0) {
+                InterlockedIncrement(&ctx->queue->errDrops);
+                needIdr = TRUE;
+                hadDrop = TRUE;
+            }
+            auLen = 0;
+            curFid = -1;
+            curCorrupt = FALSE;
+        }
+    }
+
+    free(usbBuf);
+    free(auBuf);
+    return 0;
+}
+
+/* =========================================================================
+ * Background H.264 -> NV12 Decode & Delivery Worker Thread
  * ========================================================================= */
 static DWORD WINAPI CameraMfWorkerProc(LPVOID param) {
     T1MFSource *src = (T1MFSource *)param;
@@ -636,13 +848,25 @@ static DWORD WINAPI CameraMfWorkerProc(LPVOID param) {
     HANDLE hFile = INVALID_HANDLE_VALUE;
     WINUSB_INTERFACE_HANDLE hMi00 = NULL, hMi01 = NULL;
     IMFTransform *mft = NULL;
-    uint8_t *usbBuf = (uint8_t *)malloc(131072);
-    uint8_t *auBuf  = (uint8_t *)malloc(524288);
-    uint8_t *txBuf  = (uint8_t *)malloc(524288);
-    size_t auLen = 0, auCap = 524288, txCap = 524288;
+    HANDLE localStop = NULL;
+    HANDLE readerThread = NULL;
+    T1AuQueue auQueue;
+    ZeroMemory(&auQueue, sizeof(auQueue));
+    BOOL auQueueInit = FALSE;
+    T1UsbReaderContext readerCtx;
+    ZeroMemory(&readerCtx, sizeof(readerCtx));
+
+    size_t txCap = 524288;
+    uint8_t *txBuf = (uint8_t *)malloc(txCap);
     BOOL spsPatchedLogged = FALSE;
 
-    if (!usbBuf || !auBuf || !txBuf) goto cleanup;
+    if (!txBuf) goto cleanup;
+    if (!AuQueue_Init(&auQueue)) goto cleanup;
+    auQueueInit = TRUE;
+
+    localStop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!localStop) goto cleanup;
+
     if (!OpenT1CameraWinUsb(&hFile, &hMi00, &hMi01)) goto cleanup;
 
     UVC_STREAM_CTRL_15 ctrl;
@@ -661,8 +885,20 @@ static DWORD WINAPI CameraMfWorkerProc(LPVOID param) {
     if (!UvcCtrlXfer(hMi01, 0xA1, UVC_GET_CUR, VS_PROBE_CONTROL, &ctrl, sizeof(ctrl))) goto cleanup;
     if (!UvcCtrlXfer(hMi01, 0x21, UVC_SET_CUR, VS_COMMIT_CONTROL, &ctrl, sizeof(ctrl))) goto cleanup;
 
-    ULONG pipeTimeout = 500;
+    ULONG pipeTimeout = 250;
+    UCHAR autoClear = 1;
     WinUsb_SetPipePolicy(hMi01, EP_VIDEO_IN, PIPE_TRANSFER_TIMEOUT, sizeof(pipeTimeout), &pipeTimeout);
+    WinUsb_SetPipePolicy(hMi01, EP_VIDEO_IN, AUTO_CLEAR_STALL, sizeof(autoClear), &autoClear);
+
+    DWORD usbBufCap = 524288u;
+    if (ctrl.dwMaxPayloadTransferSize > usbBufCap) {
+        usbBufCap = (ctrl.dwMaxPayloadTransferSize + 511u) & ~511u;
+    }
+    CamLog("UVC committed (%dx%d): maxFrame=%luB maxPayload=%luB usbBuf=%luB",
+           targetW, targetH,
+           (unsigned long)ctrl.dwMaxVideoFrameSize,
+           (unsigned long)ctrl.dwMaxPayloadTransferSize,
+           (unsigned long)usbBufCap);
 
     HRESULT hr = CoCreateInstance(&CLSID_T1_CMSH264DecoderMFT, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&mft);
     if (FAILED(hr) || !mft) {
@@ -672,9 +908,8 @@ static DWORD WINAPI CameraMfWorkerProc(LPVOID param) {
     {
         IMFAttributes *mftAttrs = NULL;
         if (SUCCEEDED(IMFTransform_GetAttributes(mft, &mftAttrs)) && mftAttrs) {
-            HRESULT hrAttrLow = IMFAttributes_SetUINT32(mftAttrs, &T1_MF_LOW_LATENCY, 1);
-            HRESULT hrAttrThr = IMFAttributes_SetUINT32(mftAttrs, &T1_CODECAPI_AVDecNumWorkerThreads, 1);
-            CamLog("MFT attrs: LowLatency=0x%08lX WorkerThreads(1)=0x%08lX", hrAttrLow, hrAttrThr);
+            IMFAttributes_SetUINT32(mftAttrs, &T1_MF_LOW_LATENCY, 1);
+            IMFAttributes_SetUINT32(mftAttrs, &T1_CODECAPI_AVDecNumWorkerThreads, 1);
             IMFAttributes_Release(mftAttrs);
         }
         ICodecAPI *codecApi = NULL;
@@ -683,15 +918,7 @@ static DWORD WINAPI CameraMfWorkerProc(LPVOID param) {
             VariantInit(&vLow);
             vLow.vt = VT_UI4;
             vLow.ulVal = 1;
-            HRESULT hrLow = ICodecAPI_SetValue(codecApi, &T1_MF_LOW_LATENCY, &vLow);
-
-            VARIANT vThr;
-            VariantInit(&vThr);
-            vThr.vt = VT_UI4;
-            vThr.ulVal = 1;
-            HRESULT hrThr = ICodecAPI_SetValue(codecApi, &T1_CODECAPI_AVDecNumWorkerThreads, &vThr);
-
-            CamLog("ICodecAPI config: LowLatency(VT_UI4)=0x%08lX WorkerThreads(1)=0x%08lX", hrLow, hrThr);
+            ICodecAPI_SetValue(codecApi, &T1_MF_LOW_LATENCY, &vLow);
             ICodecAPI_Release(codecApi);
         }
     }
@@ -723,81 +950,66 @@ static DWORD WINAPI CameraMfWorkerProc(LPVOID param) {
 
     IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-    CamLog("Streaming loop active (%dx%d, srcStride=%d)", targetW, targetH, srcStride);
 
-    int lastFid = -1;
+    readerCtx.hMi01         = hMi01;
+    readerCtx.stopEvents[0] = src->stopEvent;
+    readerCtx.stopEvents[1] = localStop;
+    readerCtx.usbBufCap     = usbBufCap;
+    readerCtx.queue         = &auQueue;
+
+    readerThread = CreateThread(NULL, 0, CameraUsbReaderProc, &readerCtx, 0, NULL);
+    if (!readerThread) {
+        CamLog("CreateThread(CameraUsbReaderProc) failed err=%lu", GetLastError());
+        goto cleanup;
+    }
+
+    CamLog("Streaming loop active (%dx%d, srcStride=%d, dual-thread USB reader)", targetW, targetH, srcStride);
+
+    HANDLE waitHandles[2] = { src->stopEvent, auQueue.semReady };
     LONGLONG frameNum = 0;
-    int auLogged = 0;
 
     while (WaitForSingleObject(src->stopEvent, 0) == WAIT_TIMEOUT) {
-        ULONG rx = 0;
-        if (!WinUsb_ReadPipe(hMi01, EP_VIDEO_IN, usbBuf, 131072, &rx, NULL)) {
-            if (GetLastError() == ERROR_SEM_TIMEOUT) continue;
-            CamLog("WinUsb_ReadPipe ended err=%lu", GetLastError());
-            break;
+        DWORD wres = WaitForMultipleObjects(2, waitHandles, FALSE, 250);
+        if (wres == WAIT_OBJECT_0) break;
+        if (wres != WAIT_OBJECT_0 + 1) continue;
+
+        T1AuPacket pkt;
+        if (!AuQueue_Pop(&auQueue, &pkt)) continue;
+
+        if (pkt.discontinuity) {
+            IMFTransform_ProcessMessage(mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
-        if (rx < 2) continue;
-        uint8_t hlen  = usbBuf[0];
-        uint8_t hinfo = usbBuf[1];
-        if (hlen < 2 || hlen > rx) continue;
 
-        int fid = hinfo & 0x01;
-        int eof = (hinfo >> 1) & 0x01;
-
-        if (lastFid != -1 && fid != lastFid && auLen > 0) {
-            goto feed_au;
+        const uint8_t *feedPtr = pkt.data;
+        size_t feedLen = pkt.len;
+        size_t patchedLen = PatchAuSpsZeroReorder(pkt.data, pkt.len, &txBuf, &txCap, &spsPatchedLogged);
+        if (patchedLen > 0) {
+            feedPtr = txBuf;
+            feedLen = patchedLen;
         }
-    append_payload:
-        lastFid = fid;
-        size_t payLen = rx - hlen;
-        if (auLen + payLen > auCap) {
-            size_t newCap = (auLen + payLen) * 2;
-            uint8_t *nb = (uint8_t *)realloc(auBuf, newCap);
-            if (!nb) break;
-            auBuf = nb;
-            auCap = newCap;
-        }
-        memcpy(auBuf + auLen, usbBuf + hlen, payLen);
-        auLen += payLen;
 
-        if (!eof) continue;
-
-    feed_au:
-        if (auLen > 0) {
-            if (auLogged < 6) { LogH264NalSummary(auBuf, auLen, auLogged++); }
-            const uint8_t *feedPtr = auBuf;
-            size_t feedLen = auLen;
-            size_t patchedLen = PatchAuSpsZeroReorder(auBuf, auLen, &txBuf, &txCap, &spsPatchedLogged);
-            if (patchedLen > 0) {
-                feedPtr = txBuf;
-                feedLen = patchedLen;
-            }
-            IMFMediaBuffer *inBuf = NULL;
-            IMFSample *inSample = NULL;
-            if (SUCCEEDED(MFCreateMemoryBuffer((DWORD)feedLen, &inBuf))) {
-                BYTE *pDst = NULL;
-                if (SUCCEEDED(IMFMediaBuffer_Lock(inBuf, &pDst, NULL, NULL))) {
-                    memcpy(pDst, feedPtr, feedLen);
-                    IMFMediaBuffer_Unlock(inBuf);
-                    IMFMediaBuffer_SetCurrentLength(inBuf, (DWORD)feedLen);
-                    if (SUCCEEDED(MFCreateSample(&inSample))) {
-                        IMFSample_AddBuffer(inSample, inBuf);
-                        IMFSample_SetSampleTime(inSample, MFGetSystemTime());
-                        IMFSample_SetSampleDuration(inSample, 333333LL);
-                        IMFTransform_ProcessInput(mft, 0, inSample, 0);
-                        IMFSample_Release(inSample);
+        IMFMediaBuffer *inBuf = NULL;
+        IMFSample *inSample = NULL;
+        if (SUCCEEDED(MFCreateMemoryBuffer((DWORD)feedLen, &inBuf))) {
+            BYTE *pDst = NULL;
+            if (SUCCEEDED(IMFMediaBuffer_Lock(inBuf, &pDst, NULL, NULL))) {
+                memcpy(pDst, feedPtr, feedLen);
+                IMFMediaBuffer_Unlock(inBuf);
+                IMFMediaBuffer_SetCurrentLength(inBuf, (DWORD)feedLen);
+                if (SUCCEEDED(MFCreateSample(&inSample))) {
+                    IMFSample_AddBuffer(inSample, inBuf);
+                    IMFSample_SetSampleTime(inSample, pkt.captureTs);
+                    IMFSample_SetSampleDuration(inSample, 333333LL);
+                    if (pkt.discontinuity) {
+                        IMFSample_SetUINT32(inSample, &MFSampleExtension_Discontinuity, 1);
                     }
+                    IMFTransform_ProcessInput(mft, 0, inSample, 0);
+                    IMFSample_Release(inSample);
                 }
-                IMFMediaBuffer_Release(inBuf);
             }
-            auLen = 0;
-            if (eof) {
-                lastFid = -1;
-            } else {
-                eof = 0;
-                goto append_payload;
-            }
+            IMFMediaBuffer_Release(inBuf);
         }
+        free(pkt.data);
 
         IMFSample *latestDecoded = NULL;
         int burstDropped = 0;
@@ -852,15 +1064,29 @@ static DWORD WINAPI CameraMfWorkerProc(LPVOID param) {
             }
             if (outBuf) IMFMediaBuffer_Release(outBuf);
         }
+
         if (latestDecoded) {
             frameNum++;
-            DeliverDecodedNv12Sample(src, latestDecoded, targetW, targetH, srcStride, frameNum, burstDropped);
+            DeliverDecodedNv12Sample(src, latestDecoded, targetW, targetH, srcStride, frameNum, burstDropped, &auQueue);
             IMFSample_Release(latestDecoded);
         }
     }
 
 cleanup:
-    CamLog("CameraMfWorkerProc stopping and releasing MI_00");
+    if (localStop) SetEvent(localStop);
+    if (auQueueInit) AuQueue_Stop(&auQueue);
+    if (readerThread) {
+        WaitForSingleObject(readerThread, 2000);
+        CloseHandle(readerThread);
+    }
+    if (auQueueInit) {
+        CamLog("CameraMfWorkerProc stopping (usb_err=%ld, trunc=%ld, ring=%ld, resync=%ld)",
+               auQueue.errDrops, auQueue.truncDrops, auQueue.ringDrops, auQueue.idrResyncs);
+        AuQueue_Destroy(&auQueue);
+    } else {
+        CamLog("CameraMfWorkerProc stopping and releasing MI_00");
+    }
+    if (localStop) CloseHandle(localStop);
     if (mft) {
         IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         IMFTransform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -869,8 +1095,6 @@ cleanup:
     if (hMi01) WinUsb_Free(hMi01);
     if (hMi00) WinUsb_Free(hMi00);
     if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
-    free(usbBuf);
-    free(auBuf);
     free(txBuf);
     CoUninitialize();
     return 0;
@@ -921,7 +1145,6 @@ static HRESULT STDMETHODCALLTYPE Stream_QueryInterface(IMFMediaStream2 *iface, R
     if (IsEqualIID(riid, &IID_IMarshal) && self->ftm) {
         return IUnknown_QueryInterface(self->ftm, riid, ppv);
     }
-    LogMissingIid("Stream_QueryInterface", riid);
     *ppv = NULL;
     return E_NOINTERFACE;
 }
@@ -1117,11 +1340,7 @@ static HRESULT STDMETHODCALLTYPE StmGS_QueryInterface(IMFGetService *p, REFIID r
 static ULONG   STDMETHODCALLTYPE StmGS_AddRef(IMFGetService *p) { return Stream_AddRef((IMFMediaStream2 *)StreamFromGetService(p)); }
 static ULONG   STDMETHODCALLTYPE StmGS_Release(IMFGetService *p) { return Stream_Release((IMFMediaStream2 *)StreamFromGetService(p)); }
 static HRESULT STDMETHODCALLTYPE StmGS_GetService(IMFGetService *p, REFGUID guidService, REFIID riid, LPVOID *ppvObject) {
-    (void)p;
-    wchar_t wsvc[64] = {0}, wiid[64] = {0};
-    StringFromGUID2(guidService, wsvc, 64);
-    StringFromGUID2(riid, wiid, 64);
-    CamLog("StmGS_GetService: unsupported svc=%ls iid=%ls", wsvc, wiid);
+    (void)p; (void)guidService; (void)riid;
     if (!ppvObject) return E_POINTER;
     *ppvObject = NULL;
     return MF_E_UNSUPPORTED_SERVICE;
@@ -1134,12 +1353,7 @@ static HRESULT STDMETHODCALLTYPE StmKS_QueryInterface(IKsControl *p, REFIID r, v
 static ULONG   STDMETHODCALLTYPE StmKS_AddRef(IKsControl *p) { return Stream_AddRef((IMFMediaStream2 *)StreamFromKsControl(p)); }
 static ULONG   STDMETHODCALLTYPE StmKS_Release(IKsControl *p) { return Stream_Release((IMFMediaStream2 *)StreamFromKsControl(p)); }
 static HRESULT STDMETHODCALLTYPE StmKS_KsProperty(IKsControl *p, PKSPROPERTY Property, ULONG PropertyLength, LPVOID PropertyData, ULONG DataLength, ULONG *BytesReturned) {
-    (void)p; (void)PropertyData; (void)DataLength;
-    if (Property && PropertyLength >= sizeof(KSPROPERTY)) {
-        wchar_t wset[64] = {0};
-        StringFromGUID2(&Property->Set, wset, 64);
-        CamLog("StmKS_KsProperty: set=%ls id=%lu flags=0x%lX", wset, Property->Id, Property->Flags);
-    }
+    (void)p; (void)Property; (void)PropertyLength; (void)PropertyData; (void)DataLength;
     if (BytesReturned) *BytesReturned = 0;
     return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
 }
@@ -1197,7 +1411,6 @@ static HRESULT STDMETHODCALLTYPE Source_QueryInterface(IMFMediaSourceEx *iface, 
         return IUnknown_QueryInterface(self->ftm, riid, ppv);
     }
 
-    LogMissingIid("Source_QueryInterface", riid);
     *ppv = NULL;
     return E_NOINTERFACE;
 }
@@ -1449,11 +1662,7 @@ static HRESULT STDMETHODCALLTYPE GS_QueryInterface(IMFGetService *p, REFIID r, v
 static ULONG   STDMETHODCALLTYPE GS_AddRef(IMFGetService *p) { return Source_AddRef((IMFMediaSourceEx *)SourceFromGetService(p)); }
 static ULONG   STDMETHODCALLTYPE GS_Release(IMFGetService *p) { return Source_Release((IMFMediaSourceEx *)SourceFromGetService(p)); }
 static HRESULT STDMETHODCALLTYPE GS_GetService(IMFGetService *p, REFGUID guidService, REFIID riid, LPVOID *ppvObject) {
-    (void)p;
-    wchar_t wsvc[64] = {0}, wiid[64] = {0};
-    StringFromGUID2(guidService, wsvc, 64);
-    StringFromGUID2(riid, wiid, 64);
-    CamLog("GS_GetService: unsupported svc=%ls iid=%ls", wsvc, wiid);
+    (void)p; (void)guidService; (void)riid;
     if (!ppvObject) return E_POINTER;
     *ppvObject = NULL;
     return MF_E_UNSUPPORTED_SERVICE;
@@ -1466,12 +1675,7 @@ static HRESULT STDMETHODCALLTYPE KS_QueryInterface(IKsControl *p, REFIID r, void
 static ULONG   STDMETHODCALLTYPE KS_AddRef(IKsControl *p) { return Source_AddRef((IMFMediaSourceEx *)SourceFromKsControl(p)); }
 static ULONG   STDMETHODCALLTYPE KS_Release(IKsControl *p) { return Source_Release((IMFMediaSourceEx *)SourceFromKsControl(p)); }
 static HRESULT STDMETHODCALLTYPE KS_KsProperty(IKsControl *p, PKSPROPERTY Property, ULONG PropertyLength, LPVOID PropertyData, ULONG DataLength, ULONG *BytesReturned) {
-    (void)p; (void)PropertyData; (void)DataLength;
-    if (Property && PropertyLength >= sizeof(KSPROPERTY)) {
-        wchar_t wset[64] = {0};
-        StringFromGUID2(&Property->Set, wset, 64);
-        CamLog("KS_KsProperty: set=%ls id=%lu flags=0x%lX", wset, Property->Id, Property->Flags);
-    }
+    (void)p; (void)Property; (void)PropertyLength; (void)PropertyData; (void)DataLength;
     if (BytesReturned) *BytesReturned = 0;
     return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
 }
@@ -1538,7 +1742,6 @@ static HRESULT STDMETHODCALLTYPE Act_GetCount(IMFActivate *p, UINT32 *c) { retur
 static HRESULT STDMETHODCALLTYPE Act_GetItemByIndex(IMFActivate *p, UINT32 i, GUID *k, PROPVARIANT *v) { return IMFAttributes_GetItemByIndex(SourceFromActivate(p)->attrs, i, k, v); }
 static HRESULT STDMETHODCALLTYPE Act_CopyAllItems(IMFActivate *p, IMFAttributes *d) { return IMFAttributes_CopyAllItems(SourceFromActivate(p)->attrs, d); }
 static HRESULT STDMETHODCALLTYPE Act_ActivateObject(IMFActivate *p, REFIID riid, void **ppv) {
-    LogGuidCall("Act_ActivateObject", riid);
     return Source_QueryInterface((IMFMediaSourceEx *)SourceFromActivate(p), riid, ppv);
 }
 static HRESULT STDMETHODCALLTYPE Act_ShutdownObject(IMFActivate *p) {
@@ -1566,7 +1769,6 @@ static const IMFActivateVtbl g_activateVtbl = {
  * Object Construction
  * ========================================================================= */
 static HRESULT CreateT1MFSource(REFIID riid, void **ppv) {
-    LogGuidCall("CreateT1MFSource(entry)", riid);
     if (!ppv) return E_POINTER;
     *ppv = NULL;
 
@@ -1673,7 +1875,6 @@ static HRESULT STDMETHODCALLTYPE CF_QueryInterface(IClassFactory *iface, REFIID 
         *ppv = iface;
         return S_OK;
     }
-    LogMissingIid("CF_QueryInterface", riid);
     *ppv = NULL;
     return E_NOINTERFACE;
 }
@@ -1697,7 +1898,6 @@ static const IClassFactoryVtbl g_cfVtbl = {
 static T1MFClassFactory g_cf = { &g_cfVtbl };
 
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID *ppv) {
-    LogGuidCall("DllGetClassObject(riid)", riid);
     if (!IsEqualCLSID(rclsid, &CLSID_T1CameraMFSource)) {
         if (ppv) *ppv = NULL;
         return CLASS_E_CLASSNOTAVAILABLE;
@@ -1741,11 +1941,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_hModule = hInst;
         DisableThreadLibraryCalls(hInst);
-        CamLog("DllMain(DLL_PROCESS_ATTACH) loaded");
     }
     return TRUE;
 }
-
-
-
 
