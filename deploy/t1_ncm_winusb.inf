@@ -1,0 +1,51 @@
+; Apple T1 CDC-NCM Control (MI_04) & Data (MI_05) WinUSB Driver
+; Replaces manual Zadig binding for T1TouchIDBridge v1.0.0-RC
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBDevice
+ClassGuid   = {88BAE032-5A81-49F0-BC3D-A4FF138216D6}
+Provider    = %ManufacturerName%
+DriverVer   = 12/16/2026,1.0.0.0
+CatalogFile = t1_ncm_winusb.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceName.MI04% = USB_Install_MI04, USB\VID_05AC&PID_8600&MI_04
+%DeviceName.MI05% = USB_Install_MI05, USB\VID_05AC&PID_8600&MI_05
+
+[USB_Install_MI04.NT]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[USB_Install_MI04.NT.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[USB_Install_MI04.NT.HW]
+AddReg = Dev_AddReg_MI04
+
+[Dev_AddReg_MI04]
+HKR,,DeviceInterfaceGUIDs,0x10000,"{dee824ef-729b-4a0e-9c14-b7117d33a817}"
+
+[USB_Install_MI05.NT]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[USB_Install_MI05.NT.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[USB_Install_MI05.NT.HW]
+AddReg = Dev_AddReg_MI05
+
+[Dev_AddReg_MI05]
+HKR,,DeviceInterfaceGUIDs,0x10000,"{703edd03-179f-42e9-b777-2dffacee9f91}"
+
+[Strings]
+ManufacturerName = "T1 Touch ID Boot Camp Bridge Project"
+DeviceName.MI04  = "Apple T1 CDC-NCM Control Interface (MI_04)"
+DeviceName.MI05  = "Apple T1 CDC-NCM Data Interface (MI_05)"

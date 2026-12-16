@@ -20,6 +20,7 @@ from ctypes import wintypes
 import hashlib
 import json
 import logging
+import logging.handlers
 import os
 import pathlib
 import plistlib
@@ -2402,7 +2403,7 @@ def main(
     log_handlers: list[logging.Handler] = []
     if args.log_file is not None:
         args.log_file.parent.mkdir(parents=True, exist_ok=True)
-        log_handlers.append(logging.FileHandler(args.log_file, mode="a", encoding="utf-8"))
+        log_handlers.append(logging.handlers.RotatingFileHandler(args.log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"))
     if not args.service or args.log_file is None:
         log_handlers.append(logging.StreamHandler())
     logging.basicConfig(
