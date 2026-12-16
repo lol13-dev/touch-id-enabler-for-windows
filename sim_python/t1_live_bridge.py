@@ -887,6 +887,40 @@ class MesaServiceEvent:
 T1_MAX_ENROLLED_FINGERS = 10
 
 
+def _is_xart_replay_mismatch(exc: BaseException) -> bool:
+    """Return True when BridgeOS 0x40 rejects stale xART anti-replay state (0x8002 / 32770)."""
+    msg = str(exc).lower()
+    return "32770" in msg or "0x8002" in msg
+
+
+def _quarantine_stale_xart_state(
+    state_dir: pathlib.Path,
+    xart_path: pathlib.Path,
+    user_id: int,
+) -> pathlib.Path | None:
+    """
+    Quarantine stale Windows catacomb + record.xart files after macOS advances the T1
+    hardware xART counter, preserving FDRData, volume.uuid, and keybag.state.
+    """
+    candidates = [
+        state_dir / "catacomb_master.bin",
+        state_dir / f"catacomb_{user_id}.bin",
+        state_dir / "finger_map.json",
+        xart_path,
+    ]
+    existing_files = [p for p in candidates if p.is_file()]
+    if not existing_files:
+        return None
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    backup_dir = state_dir.parent / f"t1_state_backup_xart_{stamp}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for src in existing_files:
+        dst = backup_dir / src.name
+        src.replace(dst)
+    return backup_dir
+
+
 class T1BiometricClient:
     """Live BridgeXPC RPC client for Apple T1 bkremoted (port 52032)."""
 
@@ -1322,84 +1356,99 @@ class T1BiometricClient:
                     return
                 raise
 
-    def restore_catacombs(self, user_id: int = 501, force_restore: bool = False) -> list[tuple[int, bytes]]:
+    def restore_catacombs(self, user_id: int = 501, xart_path: Optional[pathlib.Path] = None, force_restore: bool = False) -> list[tuple[int, bytes]]:
         state_dir = pathlib.Path(__file__).resolve().parent.parent / "t1_state"
         keybag_path = state_dir / "keybag.state"
         master_path = state_dir / "catacomb_master.bin"
         user_path = state_dir / f"catacomb_{user_id}.bin"
-        with self._lock:
-            if not keybag_path.is_file():
+        try:
+            with self._lock:
+                if not keybag_path.is_file():
+                    self.perform_biometric_command(0x31, body=struct.pack("<I", user_id), response_capacity=0)
+                    return self._list_identities_unlocked(user_id)
+
+                publish_keybag_first_unlock(keybag_path)
+
+                xart_deadline = time.monotonic() + 4.0
+                while True:
+                    xart_avail = self.perform_biometric_command(CMD_BK_IS_XART_AVAILABLE, response_capacity=1)
+                    if xart_avail == b"\x01" or time.monotonic() >= xart_deadline:
+                        logging.info("Pre-restore xart_available=%s", xart_avail.hex())
+                        break
+                    time.sleep(0.25)
+
+                with T1SepKeybagAcmLease(keybag_path, for_enrollment=False) as cred:
+                    self._reassert_user_policy_with_cred(user_id, cred)
+
+                    # Fast path: ONLY short-circuit when live 0x42 identities are non-empty (catacomb_restore.rs:375-385)
+                    existing = self._list_identities_unlocked(user_id)
+                    if existing and not force_restore:
+                        logging.info("T1 Mesa already has %d live identity(ies) loaded in RAM; skipping 0x40 restore.", len(existing))
+                        return existing
+
+                    if not (master_path.is_file() and user_path.is_file()):
+                        if user_path.is_file() and not master_path.is_file():
+                            logging.warning("Ignoring unpaired %s because %s is missing; re-enroll after T1 reset.", user_path.name, master_path.name)
+                        return existing
+
+                    master_blob = master_path.read_bytes()
+                    user_blob = user_path.read_bytes()
+
+                    # Exact native restore sequence (catacomb_restore.rs:387-436):
+                    # 0x31(-1) -> 0x28/0x3C -> 0x40(master) -> 0x28/0x3C -> 0x40(user) -> 0x28/0x3C -> 0x42(user) -> 0x27(user)
+                    self.perform_biometric_command(0x31, body=struct.pack("<I", 0xFFFFFFFF), response_capacity=0)
+                    pre_states = self._read_catacomb_states()
+                    logging.info("Pre-restore catacomb states (0x3C): %s", pre_states)
+
+                    logging.info("Loading master catacomb via 0x40 (%s, %d bytes)...", master_path.name, len(master_blob))
+                    try:
+                        self.perform_biometric_command(0x40, body=master_blob, response_capacity=0)
+                    except Exception as exc:
+                        raise RuntimeError(f"0x40 master catacomb ({len(master_blob)}B) failed: {exc}") from exc
+
+                    master_states = self._read_catacomb_states()
+                    logging.info("Post-master catacomb states (0x3C): %s", master_states)
+                    master_st = next((st for uid, st in master_states if uid == 0xFFFFFFFF), None)
+                    if master_st is None or (master_st & 1) == 0:
+                        raise RuntimeError(f"Master catacomb not loaded after 0x40 (state={master_st!r}, states={master_states})")
+
+                    logging.info("Loading user catacomb via 0x40 (%s, %d bytes)...", user_path.name, len(user_blob))
+                    try:
+                        self.perform_biometric_command(0x40, body=user_blob, response_capacity=0)
+                    except Exception as exc:
+                        raise RuntimeError(f"0x40 user catacomb ({len(user_blob)}B) failed: {exc}") from exc
+
+                    user_states = self._read_catacomb_states()
+                    logging.info("Post-user catacomb states (0x3C): %s", user_states)
+                    user_st = next((st for uid, st in user_states if uid == (user_id & 0xFFFFFFFF)), None)
+                    if user_st is None or (user_st & 3) != 3:
+                        raise RuntimeError(f"User {user_id} catacomb not securely loaded after 0x40 (state={user_st!r}, states={user_states})")
+
+                    restored = self._list_identities_unlocked(user_id)
+                    logging.info("Restored T1 Mesa identities count: %d (%s)", len(restored), [ident.hex() for _, ident in restored])
+
+                    sks_raw = self.perform_biometric_command(0x27, body=struct.pack("<I", user_id), response_capacity=4)
+                    if len(sks_raw) == 4:
+                        (sks_state,) = struct.unpack("<I", sks_raw)
+                        logging.info("Post-restore SEP SKS lock state (0x27): 0x%08X", sks_state)
+                        if (sks_state & 0x80) != 0:
+                            raise RuntimeError(f"SEP SKS reports restored catacomb corrupted (0x{sks_state:08X})")
+
+                    return restored
+        except RuntimeError as exc:
+            if _is_xart_replay_mismatch(exc):
+                base_dir = pathlib.Path(__file__).resolve().parent.parent
+                resolved_xart = xart_path if xart_path is not None else (base_dir / "fdr_backup" / "record.xart")
+                backup_dir = _quarantine_stale_xart_state(base_dir / "t1_state", resolved_xart, user_id)
+                logging.warning(
+                    "Dual-boot xART anti-replay mismatch (0x8002): macOS advanced the T1 hardware counter. "
+                    "Quarantined stale Windows catacomb/xART files to %s (FDRData preserved). "
+                    "Re-enroll your fingerprint in Windows Settings -> Sign-in options.",
+                    backup_dir if backup_dir is not None else "<none>",
+                )
                 self.perform_biometric_command(0x31, body=struct.pack("<I", user_id), response_capacity=0)
-                return self._list_identities_unlocked(user_id)
-
-            publish_keybag_first_unlock(keybag_path)
-
-            xart_deadline = time.monotonic() + 4.0
-            while True:
-                xart_avail = self.perform_biometric_command(CMD_BK_IS_XART_AVAILABLE, response_capacity=1)
-                if xart_avail == b"\x01" or time.monotonic() >= xart_deadline:
-                    logging.info("Pre-restore xart_available=%s", xart_avail.hex())
-                    break
-                time.sleep(0.25)
-
-            with T1SepKeybagAcmLease(keybag_path, for_enrollment=False) as cred:
-                self._reassert_user_policy_with_cred(user_id, cred)
-
-                # Fast path: ONLY short-circuit when live 0x42 identities are non-empty (catacomb_restore.rs:375-385)
-                existing = self._list_identities_unlocked(user_id)
-                if existing and not force_restore:
-                    logging.info("T1 Mesa already has %d live identity(ies) loaded in RAM; skipping 0x40 restore.", len(existing))
-                    return existing
-
-                if not (master_path.is_file() and user_path.is_file()):
-                    if user_path.is_file() and not master_path.is_file():
-                        logging.warning("Ignoring unpaired %s because %s is missing; re-enroll after T1 reset.", user_path.name, master_path.name)
-                    return existing
-
-                master_blob = master_path.read_bytes()
-                user_blob = user_path.read_bytes()
-
-                # Exact native restore sequence (catacomb_restore.rs:387-436):
-                # 0x31(-1) -> 0x28/0x3C -> 0x40(master) -> 0x28/0x3C -> 0x40(user) -> 0x28/0x3C -> 0x42(user) -> 0x27(user)
-                self.perform_biometric_command(0x31, body=struct.pack("<I", 0xFFFFFFFF), response_capacity=0)
-                pre_states = self._read_catacomb_states()
-                logging.info("Pre-restore catacomb states (0x3C): %s", pre_states)
-
-                logging.info("Loading master catacomb via 0x40 (%s, %d bytes)...", master_path.name, len(master_blob))
-                try:
-                    self.perform_biometric_command(0x40, body=master_blob, response_capacity=0)
-                except Exception as exc:
-                    raise RuntimeError(f"0x40 master catacomb ({len(master_blob)}B) failed: {exc}") from exc
-
-                master_states = self._read_catacomb_states()
-                logging.info("Post-master catacomb states (0x3C): %s", master_states)
-                master_st = next((st for uid, st in master_states if uid == 0xFFFFFFFF), None)
-                if master_st is None or (master_st & 1) == 0:
-                    raise RuntimeError(f"Master catacomb not loaded after 0x40 (state={master_st!r}, states={master_states})")
-
-                logging.info("Loading user catacomb via 0x40 (%s, %d bytes)...", user_path.name, len(user_blob))
-                try:
-                    self.perform_biometric_command(0x40, body=user_blob, response_capacity=0)
-                except Exception as exc:
-                    raise RuntimeError(f"0x40 user catacomb ({len(user_blob)}B) failed: {exc}") from exc
-
-                user_states = self._read_catacomb_states()
-                logging.info("Post-user catacomb states (0x3C): %s", user_states)
-                user_st = next((st for uid, st in user_states if uid == (user_id & 0xFFFFFFFF)), None)
-                if user_st is None or (user_st & 3) != 3:
-                    raise RuntimeError(f"User {user_id} catacomb not securely loaded after 0x40 (state={user_st!r}, states={user_states})")
-
-                restored = self._list_identities_unlocked(user_id)
-                logging.info("Restored T1 Mesa identities count: %d (%s)", len(restored), [ident.hex() for _, ident in restored])
-
-                sks_raw = self.perform_biometric_command(0x27, body=struct.pack("<I", user_id), response_capacity=4)
-                if len(sks_raw) == 4:
-                    (sks_state,) = struct.unpack("<I", sks_raw)
-                    logging.info("Post-restore SEP SKS lock state (0x27): 0x%08X", sks_state)
-                    if (sks_state & 0x80) != 0:
-                        raise RuntimeError(f"SEP SKS reports restored catacomb corrupted (0x{sks_state:08X})")
-
-                return restored
+                return []
+            raise
 
     def enroll_finger(self, user_id: int = 501, timeout_s: float = 45.0, stop_event: Optional[threading.Event] = None, cancel_event: Optional[threading.Event] = None) -> Optional[bytes]:
         state_dir = pathlib.Path(__file__).resolve().parent.parent / "t1_state"
