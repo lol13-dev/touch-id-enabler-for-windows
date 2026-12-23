@@ -805,14 +805,27 @@ class UserSpaceIpv6TcpStack:
 
     def _pump_loop(self) -> None:
         err_backoff = 0.05
+        consecutive_fatal = 0
         while not self.stop_event.is_set():
             try:
                 frames = self.link.recv_eth_frames()
                 err_backoff = 0.05
+                consecutive_fatal = 0
                 for eth in frames:
                     self._handle_eth_frame(eth)
             except Exception as exc:
                 if not self.stop_event.is_set():
+                    err_no = getattr(exc, "errno", None)
+                    if isinstance(exc, OSError) and err_no in (2, 5, 6, 19, 22, 31, 1167):
+                        consecutive_fatal += 1
+                        if consecutive_fatal >= 3:
+                            logging.warning(
+                                "CDC-NCM USB pipe lost after %d consecutive fatal errors (%s); stopping pump loop.",
+                                consecutive_fatal,
+                                exc,
+                            )
+                            self.stop_event.set()
+                            break
                     logging.debug("CDC-NCM pump notice: %s", exc)
                     time.sleep(err_backoff)
                     err_backoff = min(0.5, err_backoff * 2.0)
@@ -1950,18 +1963,49 @@ class T1LiveBridgeServer(TouchIDSensorServer):
 
     def handle_frame(self, frame: PacketFrame) -> bytes:
         self._had_client = True
-        self._check_sleep_wake_and_recover()
+        if frame.msg_type == CMD_CANCEL and (
+            (self.t1_init_failed is not None and self.t1_init_failed.is_set())
+            or (self.t1_ready_event is not None and not self.t1_ready_event.is_set())
+        ):
+            self._cached_match_expires_mono = 0.0
+            self._cached_match_uses_left = 0
+            return encode_packet(
+                RSP_ACK, frame.seq_id, STATUS_CANCELED, ACK_RSP_STRUCT.pack(frame.seq_id, 0)
+            )
+        if frame.msg_type not in (CMD_PING, CMD_CANCEL):
+            self._check_sleep_wake_and_recover()
+        if self.t1_init_failed is not None and self.t1_init_failed.is_set():
+            if frame.msg_type != CMD_PING:
+                if frame.msg_type == CMD_CAPTURE_SAMPLE:
+                    stop_ev = getattr(self, "service_stop_event", None)
+                    if stop_ev is not None:
+                        stop_ev.wait(timeout=1.5)
+                    else:
+                        time.sleep(1.5)
+                return encode_packet(
+                    RSP_ERROR, frame.seq_id, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(frame.msg_type, 0x05)
+                )
         if self.t1_ready_event is not None and not self.t1_ready_event.is_set():
             if frame.msg_type != CMD_PING:
-                logging.info(
-                    "Holding Named Pipe cmd=0x%04X while T1 hardware finishes init/wake...",
-                    frame.msg_type,
-                )
+                now_m = time.monotonic()
+                if (now_m - getattr(self, "_last_hold_log_mono", 0.0)) >= 5.0:
+                    self._last_hold_log_mono = now_m
+                    logging.info(
+                        "Holding Named Pipe cmd=0x%04X while T1 hardware finishes init/wake...",
+                        frame.msg_type,
+                    )
                 self.t1_ready_event.wait(timeout=20.0)
         if self.t1_init_failed is not None and self.t1_init_failed.is_set():
-            return encode_packet(
-                RSP_ERROR, frame.seq_id, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(frame.msg_type, 0x05)
-            )
+            if frame.msg_type == CMD_CANCEL:
+                self._cached_match_expires_mono = 0.0
+                self._cached_match_uses_left = 0
+                return encode_packet(
+                    RSP_ACK, frame.seq_id, STATUS_CANCELED, ACK_RSP_STRUCT.pack(frame.seq_id, 0)
+                )
+            if frame.msg_type != CMD_PING:
+                return encode_packet(
+                    RSP_ERROR, frame.seq_id, STATUS_TIMEOUT, ERROR_RSP_STRUCT.pack(frame.msg_type, 0x05)
+                )
         if self.biometric_client is None:
             return super().handle_frame(frame)
 
@@ -2617,10 +2661,20 @@ def main(
             if not _wait_for_t1_usb_interfaces(timeout_s=15.0):
                 if t1_init_failed is not None:
                     t1_init_failed.set()
+                if t1_ready_event is not None:
+                    t1_ready_event.set()
                 raise RuntimeError("T1 USB device dropped to CM_PROB_PHANTOM after S3 sleep; Windows Restart required.")
             if t1_init_failed is not None:
                 t1_init_failed.clear()
-            _init_live_t1()
+            try:
+                _init_live_t1()
+            except Exception:
+                _teardown_live_t1_locked()
+                if t1_init_failed is not None:
+                    t1_init_failed.set()
+                if t1_ready_event is not None:
+                    t1_ready_event.set()
+                raise
             server.biometric_client = biometric_client
             server.sync_wake_clocks()
             if t1_ready_event is not None:
@@ -2634,13 +2688,34 @@ def main(
         k32.WaitForMultipleObjects.restype = wintypes.DWORD
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
+        def _try_degraded_recovery() -> None:
+            if t1_init_failed is None or not t1_init_failed.is_set():
+                return
+            if not _probe_live_winusb_ready():
+                return
+            logging.info("T1 USB interfaces returned; auto-recovering from degraded/phantom standby...")
+            try:
+                _reinit_live_t1()
+                logging.info("T1 Touch ID hardware auto-recovered from degraded/phantom standby.")
+            except Exception as exc:
+                logging.warning("Degraded-standby auto-recovery failed: %s", exc)
+
         h_susp = k32.CreateEventW(None, False, False, "Global\\T1TouchIDBridgeSuspend")
         h_resm = k32.CreateEventW(None, False, False, "Global\\T1TouchIDBridgeResume")
         if not h_susp or not h_resm:
+            logging.warning("Global S3 power events unavailable; running degraded-standby USB watcher only.")
+            if h_susp:
+                k32.CloseHandle(h_susp)
+            if h_resm:
+                k32.CloseHandle(h_resm)
+            while getattr(server, "running", True):
+                time.sleep(5.0)
+                _try_degraded_recovery()
             return
 
         handles = (wintypes.HANDLE * 2)(h_susp, h_resm)
         last_resume_mono = 0.0
+        last_degraded_probe_mono = 0.0
         try:
             while getattr(server, "running", True):
                 rc = k32.WaitForMultipleObjects(2, handles, False, 1000)
@@ -2659,6 +2734,15 @@ def main(
                         logging.info("T1 Touch ID hardware re-initialized and ready after S3 wake.")
                     except Exception as exc:
                         logging.error("Proactive S3 wake recovery failed: %s", exc)
+                elif rc == 258:
+                    now_m = time.monotonic()
+                    if (
+                        t1_init_failed is not None
+                        and t1_init_failed.is_set()
+                        and (now_m - last_degraded_probe_mono) >= 5.0
+                    ):
+                        last_degraded_probe_mono = now_m
+                        _try_degraded_recovery()
         finally:
             k32.CloseHandle(h_susp)
             k32.CloseHandle(h_resm)
@@ -2690,14 +2774,8 @@ def main(
                             max_attempts,
                             exc,
                         )
-                        if xart_server is not None:
-                            xart_server.stop_event.set()
-                        if biometric_client is not None:
-                            biometric_client.close()
-                        if ipv6_stack is not None:
-                            ipv6_stack.stop()
-                        if ncm_link is not None:
-                            ncm_link.close()
+                        with server._reinit_lock:
+                            _teardown_live_t1_locked()
                         time.sleep(1.5)
                         continue
                     if isinstance(exc, OSError):
@@ -2707,9 +2785,18 @@ def main(
                         )
                     else:
                         logging.error("Live T1 BiometricKit / SEP session error: %s", exc)
+                    with server._reinit_lock:
+                        _teardown_live_t1_locked()
                     t1_init_failed.set()
                     t1_ready_event.set()
-                    server.running = False
+                    if args.service:
+                        logging.warning(
+                            "Entering degraded/phantom standby (keeping T1TouchIDBridge and Named Pipe alive; polling every 5.0s for MI_04/MI_05/MI_07)."
+                        )
+                        _signal_scm_ready()
+                        threading.Thread(target=_power_event_watcher, name="t1-power-watcher", daemon=True).start()
+                    else:
+                        server.running = False
                     if service_ready_event is not None:
                         service_ready_event.set()
 
