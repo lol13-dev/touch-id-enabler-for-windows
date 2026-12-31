@@ -1,11 +1,11 @@
 ﻿; =============================================================================
-; Apple T1 Touch ID Bridge — Single-File Inno Setup 6 Installer (v1.0.0-RC)
+; Apple T1 Touch ID Bridge — Single-File Inno Setup 6 Installer (v1.0.0-RC2)
 ; Target: MacBook Pro 13"/15" Touch Bar (A1706 / A1707, USB\VID_05AC&PID_8600)
 ; OS:     Windows 10 22H2 x64 (Boot Camp)
 ; =============================================================================
 
 #define AppName        "Apple T1 Touch ID Bridge"
-#define AppVersion     "1.0.0-RC"
+#define AppVersion     "1.0.0-RC2"
 #define AppPublisher   "touchid-bootcamp-bridge"
 #define AppExeName     "t1_bridge_svc.exe"
 
@@ -179,9 +179,12 @@ Filename: "{sys}\powercfg.exe"; Parameters: "/setactive SCHEME_CURRENT"; \
 
 [Code]
 const
+  UNINSTALL_REG_KEY   = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{A1707054-05AC-8600-1000-543142490001}_is1';
   POLICY_RESTRICT_KEY = 'SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions';
+  BIOS_REG_KEY        = 'HARDWARE\DESCRIPTION\System\BIOS';
   T1_USB_ENUM_KEY     = 'SYSTEM\CurrentControlSet\Enum\USB\VID_05AC&PID_8600';
   T1_MI07_ENUM_KEY    = 'SYSTEM\CurrentControlSet\Enum\USB\VID_05AC&PID_8600&MI_07';
+  T1_ACPI_ENUM_KEY    = 'SYSTEM\CurrentControlSet\Enum\ACPI\APP7777';
   WINBIO_DAT_NAME     = 'A17070DB-05AC-8600-9111-543142490001.DAT';
 
 var
@@ -192,6 +195,142 @@ var
   gSleepRecoveryWasRunning: Boolean;
   gBridgeWasRunning: Boolean;
   gWbioWasRunning: Boolean;
+  gAlreadyInstalled: Boolean;
+  gInstalledVersion: string;
+  gUninstallExe: string;
+  gIsModifyMode: Boolean;
+  gSuppressExitPrompt: Boolean;
+  MaintPage: TInputOptionWizardPage;
+
+// -----------------------------------------------------------------------------
+// Helper: Command-line switch check, Boolean string, and Registry subkey check
+// -----------------------------------------------------------------------------
+function HasCommandLineSwitch(const SwitchName: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function BoolWord(const B: Boolean): string;
+begin
+  if B then Result := 'yes' else Result := 'no';
+end;
+
+function HasRegistrySubkeys(const SubKey: string): Boolean;
+var
+  Names: TArrayOfString;
+begin
+  Result := RegGetSubkeyNames(HKLM, SubKey, Names) and (GetArrayLength(Names) > 0);
+end;
+
+function IsSupportedT1MacModel(const Manufacturer, Product: string): Boolean;
+var
+  P: string;
+begin
+  Result := False;
+  if Pos('APPLE', Uppercase(Manufacturer)) = 0 then
+    Exit;
+
+  P := Uppercase(Trim(Product));
+  // 2016-2017 MacBook Pro 13" (A1706) and 15" (A1707) with Touch Bar & Apple T1
+  if (P = 'MACBOOKPRO13,2') or
+     (P = 'MACBOOKPRO13,3') or
+     (P = 'MACBOOKPRO14,2') or
+     (P = 'MACBOOKPRO14,3') then
+    Result := True;
+end;
+
+// -----------------------------------------------------------------------------
+// HARDWARE GATE: Block non-T1 MacBooks (A1708, T2, older) & standard Windows PCs
+// -----------------------------------------------------------------------------
+function CheckHardwareCompatibility(): Boolean;
+var
+  Manufacturer, Product, Reason, Msg: string;
+  IsApple, IsT1Model, HasT1Usb, HasT1Acpi, SimulateUnsupported: Boolean;
+begin
+  Result := True;
+
+  if HasCommandLineSwitch('/FORCEHARDWARE') then
+  begin
+    Log('Hardware compatibility check bypassed via /FORCEHARDWARE.');
+    Exit;
+  end;
+
+  Manufacturer := '';
+  Product      := '';
+  RegQueryStringValue(HKLM, BIOS_REG_KEY, 'SystemManufacturer', Manufacturer);
+  RegQueryStringValue(HKLM, BIOS_REG_KEY, 'SystemProductName', Product);
+  Manufacturer := Trim(Manufacturer);
+  Product      := Trim(Product);
+  if Manufacturer = '' then Manufacturer := 'Unknown';
+  if Product = '' then Product := 'Unknown';
+
+  IsApple   := (Pos('APPLE', Uppercase(Manufacturer)) > 0);
+  IsT1Model := IsSupportedT1MacModel(Manufacturer, Product);
+  HasT1Usb  := HasRegistrySubkeys(T1_USB_ENUM_KEY);
+  HasT1Acpi := HasRegistrySubkeys(T1_ACPI_ENUM_KEY);
+
+  SimulateUnsupported := HasCommandLineSwitch('/TESTUNSUPPORTED');
+  if SimulateUnsupported then
+  begin
+    IsT1Model := False;
+    HasT1Usb  := False;
+    HasT1Acpi := False;
+  end;
+
+  Log('Hardware check: Manufacturer="' + Manufacturer + '", Product="' + Product +
+      '", IsT1Model=' + BoolWord(IsT1Model) +
+      ', HasT1Usb=' + BoolWord(HasT1Usb) +
+      ', HasT1Acpi=' + BoolWord(HasT1Acpi));
+
+  // Hard block on standard Windows laptops/PCs and non-T1 Macs
+  if (not IsT1Model) and (not HasT1Usb) and (not HasT1Acpi) then
+  begin
+    if IsApple and (not SimulateUnsupported) then
+      Reason := 'This Mac does not have an Apple T1 chip (A1708 non-Touch Bar, 2018-2020 Apple T2, and older Macs are NOT supported).'
+    else
+      Reason := 'This computer appears to be a standard Windows PC rather than an Apple T1 MacBook Pro.';
+
+    Msg :=
+      'Unsupported Hardware Detected' + #13#10 + #13#10 +
+      'Detected system: ' + Manufacturer + ' - ' + Product + #13#10 + #13#10 +
+      Reason + #13#10 + #13#10 +
+      '{#AppName} ONLY supports 2016-2017 MacBook Pro 13-inch (A1706) and 15-inch (A1707) ' +
+      'with Touch Bar running Windows 10 via Boot Camp (Apple T1: USB\VID_05AC&PID_8600).' + #13#10 + #13#10 +
+      'Installing on unsupported hardware will not enable Touch ID and may interfere with ' +
+      'Windows Hello (WbioSrvc). Setup will now exit.';
+
+    SuppressibleMsgBox(Msg, mbCriticalError, MB_OK, IDOK);
+    Result := False;
+    Exit;
+  end;
+
+  // Soft warning: Recognized T1 Mac, but USB\VID_05AC&PID_8600 is not enumerated yet
+  if not HasT1Usb then
+  begin
+    Msg :=
+      'Apple T1 USB Device Not Detected' + #13#10 + #13#10 +
+      'Detected system: ' + Manufacturer + ' - ' + Product + #13#10 + #13#10 +
+      'Your MacBook model is supported, but USB\VID_05AC&PID_8600 was not found in Windows.' + #13#10 +
+      'Please make sure Apple Boot Camp Support Software is installed before continuing.' + #13#10 + #13#10 +
+      'Do you want to continue anyway? (Select NO to exit and install Boot Camp drivers first.)';
+
+    if SuppressibleMsgBox(Msg, mbError, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
 
 // -----------------------------------------------------------------------------
 // Helper: Run a hidden system command and return exit code
@@ -310,6 +449,189 @@ begin
 end;
 
 // -----------------------------------------------------------------------------
+// Helper: Remove a specific T1 OEM driver package by original INF filename
+// (Never touches usbccgp.sys / oem5.inf or unrelated drivers)
+// -----------------------------------------------------------------------------
+procedure UninstallOemDriverByName(const TargetInfName: string);
+var
+  OutFile, Line, LowerLine, CurrentOem, OrigName, TargetLower: string;
+  Lines: TArrayOfString;
+  I, ColonPos, Rc: Integer;
+begin
+  TargetLower := Lowercase(TargetInfName);
+  OutFile := ExpandConstant('{tmp}\t1_pnp_enum.txt');
+  if not Exec(ExpandConstant('{cmd}'), '/C ""' + ExpandConstant('{sys}\pnputil.exe') + '" /enum-drivers > "' + OutFile + '" 2>&1"', '', SW_HIDE, ewWaitUntilTerminated, Rc) then
+    Exit;
+
+  if not LoadStringsFromFile(OutFile, Lines) then
+  begin
+    DeleteFile(OutFile);
+    Exit;
+  end;
+
+  CurrentOem := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Trim(Lines[I]);
+    LowerLine := Lowercase(Line);
+
+    if Pos('published name', LowerLine) = 1 then
+    begin
+      ColonPos := Pos(':', Line);
+      if ColonPos > 0 then
+        CurrentOem := Trim(Copy(Line, ColonPos + 1, Length(Line) - ColonPos));
+    end
+    else if Pos('original name', LowerLine) = 1 then
+    begin
+      ColonPos := Pos(':', Line);
+      if ColonPos > 0 then
+      begin
+        OrigName := Lowercase(Trim(Copy(Line, ColonPos + 1, Length(Line) - ColonPos)));
+        if (CurrentOem <> '') and (OrigName = TargetLower) then
+        begin
+          Log('Deleting OEM driver package: ' + CurrentOem + ' (' + OrigName + ')');
+          RunHidden('pnputil.exe', '/delete-driver ' + CurrentOem + ' /uninstall /force');
+          CurrentOem := '';
+        end;
+      end;
+    end;
+  end;
+
+  DeleteFile(OutFile);
+end;
+
+procedure UninstallMatchingOemDrivers();
+begin
+  UninstallOemDriverByName('t1_touchid_wbdi.inf');
+  UninstallOemDriverByName('t1_ncm_winusb.inf');
+  UninstallOemDriverByName('t1_camera_winusb.inf');
+end;
+
+// -----------------------------------------------------------------------------
+// BARRIERS: 1) Hardware Compatibility Gate  2) Existing Installation Detection
+// -----------------------------------------------------------------------------
+function InitializeSetup(): Boolean;
+var
+  UninsStr, Msg, VerLabel: string;
+begin
+  Result := True;
+  gAlreadyInstalled   := False;
+  gInstalledVersion   := '';
+  gUninstallExe       := '';
+  gIsModifyMode       := False;
+  gSuppressExitPrompt := False;
+
+  // Barrier 1: Stop immediately on non-T1 MacBooks or standard Windows laptops
+  if not CheckHardwareCompatibility() then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  // Barrier 2: Detect existing installation & gate behind Maintenance Mode
+  if RegKeyExists(HKLM, UNINSTALL_REG_KEY) then
+  begin
+    gAlreadyInstalled := True;
+    RegQueryStringValue(HKLM, UNINSTALL_REG_KEY, 'DisplayVersion', gInstalledVersion);
+    if RegQueryStringValue(HKLM, UNINSTALL_REG_KEY, 'UninstallString', UninsStr) then
+      gUninstallExe := RemoveQuotes(Trim(UninsStr));
+  end
+  else if ServiceExists('T1TouchIDBridge') or
+          FileExists(ExpandConstant('{commonappdata}\T1TouchIDBridge\sim_python\t1_live_bridge.py')) then
+  begin
+    gAlreadyInstalled := True;
+    gInstalledVersion := 'existing manual setup';
+  end;
+
+  if gAlreadyInstalled then
+  begin
+    if gInstalledVersion <> '' then
+      VerLabel := ' (' + gInstalledVersion + ')'
+    else
+      VerLabel := '';
+
+    if gInstalledVersion = '{#AppVersion}' then
+    begin
+      Msg :=
+        '{#AppName}' + VerLabel + ' and its T1 drivers are already installed on this computer.' + #13#10 + #13#10 +
+        'Re-installing over a working setup is not necessary unless you want to modify optional components (FaceTime HD Camera / Driver Protection), repair files, or uninstall.' + #13#10 + #13#10 +
+        'Your enrolled Touch ID fingerprints will be preserved.' + #13#10 + #13#10 +
+        'Do you want to open Maintenance Mode (Modify / Repair / Uninstall)?' + #13#10 +
+        'Select NO to exit safely without making any changes.';
+    end
+    else
+    begin
+      Msg :=
+        'An existing installation of {#AppName}' + VerLabel + ' was detected on this computer.' + #13#10 + #13#10 +
+        'Continue to upgrade to {#AppVersion}, modify components, or uninstall?' + #13#10 +
+        'Your enrolled Touch ID fingerprints (t1_state, fdr_backup, WinBioDatabase) will be preserved.' + #13#10 + #13#10 +
+        'Select NO to exit safely without making any changes.';
+    end;
+
+    if SuppressibleMsgBox(Msg, mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+procedure InitializeWizard();
+begin
+  if gAlreadyInstalled then
+  begin
+    MaintPage := CreateInputOptionPage(
+      wpWelcome,
+      'Existing Installation Detected',
+      '{#AppName} is already installed on this computer.',
+      'Select what you would like to do, then click Next:',
+      True,
+      False
+    );
+    MaintPage.Add('Modify or repair installation (change optional components or refresh files)');
+    if (gUninstallExe <> '') and FileExists(gUninstallExe) then
+      MaintPage.Add('Uninstall {#AppName} (launches native uninstaller)');
+    MaintPage.SelectedValueIndex := 0;
+  end;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  // Skip newcomer pre-install notice when user is modifying an existing setup
+  if gAlreadyInstalled and (PageID = wpInfoBefore) then
+    Result := True;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Rc: Integer;
+begin
+  Result := True;
+  if gAlreadyInstalled and (MaintPage <> nil) and (CurPageID = MaintPage.ID) then
+  begin
+    if (gUninstallExe <> '') and FileExists(gUninstallExe) and (MaintPage.SelectedValueIndex = 1) then
+    begin
+      Log('User chose Uninstall from Maintenance page; launching ' + gUninstallExe);
+      Exec(gUninstallExe, '', '', SW_SHOW, ewNoWait, Rc);
+      gSuppressExitPrompt := True;
+      WizardForm.Close;
+      Result := False;
+    end
+    else
+    begin
+      gIsModifyMode := True;
+    end;
+  end;
+end;
+
+procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
+begin
+  if gSuppressExitPrompt then
+    Confirm := False;
+end;
+
+// -----------------------------------------------------------------------------
 // Helper: Recursively copy directory (non-destructive snapshot backup)
 // -----------------------------------------------------------------------------
 procedure CopyDirRecursive(const SrcDir, DstDir: string);
@@ -408,8 +730,10 @@ begin
   // 2. Stop T1SleepRecoverySvc (if present) so its shared python.exe releases DLL handles
   StopServiceAndWait('T1SleepRecoverySvc', 15000);
 
-  // 3. Stop FrameServer briefly if updating camera plugins
-  if WizardIsComponentSelected('camera') and IsServiceRunning('FrameServer') then
+  // 3. Stop FrameServer briefly if installing, updating, or removing camera plugins
+  if (WizardIsComponentSelected('camera') or
+      FileExists(ExpandConstant('{app}\camera\t1_camera_mfsource.dll'))) and
+     IsServiceRunning('FrameServer') then
     StopServiceAndWait('FrameServer', 10000);
 
   // 4. Temporarily disable & stop WbioSrvc to release WBDI DLL handles
@@ -488,7 +812,7 @@ begin
     if (not RegQueryDWordValue(HKLM, DevParamsKey, 'OriginalConfigurationValue', CurVal)) or (CurVal <> 1) then
     begin
       gNeedsConfig2Reboot := True;
-      Log('USB Config 2 was not previously active on ' + SubKeys[I] + '; reboot required.');
+      Log('USB Config 2 was not previously active on ' + SubKeys[I] + '; Config 2 reboot required.');
     end;
 
     if RegWriteDWordValue(HKLM, DevParamsKey, 'OriginalConfigurationValue', 1) then
@@ -497,7 +821,7 @@ begin
       Log('WARNING: Could not write OriginalConfigurationValue on ' + DevParamsKey);
   end;
 
-  // Also require a clean Config 2 boot if MI_07 has never enumerated yet
+  // Also flag fresh Config 2 boot if MI_07 has never enumerated yet
   if (not RegGetSubkeyNames(HKLM, T1_MI07_ENUM_KEY, Mi07Keys)) or (GetArrayLength(Mi07Keys) = 0) then
   begin
     gNeedsConfig2Reboot := True;
@@ -512,15 +836,35 @@ begin
 end;
 
 // -----------------------------------------------------------------------------
-// STEPS 4 & 6 (POST-INSTALL): Register/Start Services in Strict Dependency Order
+// STEPS 4 & 6 (POST-INSTALL): Register/Start Services & Clean Unchecked Components
 // -----------------------------------------------------------------------------
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppDir: string;
+  AppDir, CamDshow, CamMf: string;
 begin
   if CurStep = ssPostInstall then
   begin
     AppDir := ExpandConstant('{app}');
+
+    // Modify mode cleanup: remove Camera component if user unchecked it
+    if gIsModifyMode and (not WizardIsComponentSelected('camera')) then
+    begin
+      CamDshow := AppDir + '\camera\t1_camera_dshow.dll';
+      CamMf    := AppDir + '\camera\t1_camera_mfsource.dll';
+      if FileExists(CamDshow) then
+      begin
+        Log('Modify mode: unregistering and removing FaceTime HD DirectShow filter...');
+        RunHidden('regsvr32.exe', '/u /s "' + CamDshow + '"');
+        DeleteFile(CamDshow);
+      end;
+      if FileExists(CamMf) then
+      begin
+        Log('Modify mode: unregistering and removing FaceTime HD Media Foundation source...');
+        RunHidden('regsvr32.exe', '/u /s "' + CamMf + '"');
+        DeleteFile(CamMf);
+      end;
+      UninstallOemDriverByName('t1_camera_winusb.inf');
+    end;
 
     // Step 4a: Register/Update T1TouchIDBridge
     CreateOrUpdateService(
@@ -559,8 +903,7 @@ begin
 
       if gNeedsConfig2Reboot then
       begin
-        // CRITICAL: On fresh Config 1 -> Config 2 installs, DO NOT start AppleT1SystemProtection
-        // before reboot; use delayed-auto so Windows PnP binds MI_04/MI_05/MI_07 first on boot.
+        // On fresh Config 1 -> Config 2 installs, defer guard until post-reboot PnP binding
         Log('Fresh Config 2 install: setting AppleT1SystemProtection to delayed-auto (deferred until post-reboot).');
         RunHidden('sc.exe', 'config AppleT1SystemProtection start= delayed-auto');
       end
@@ -568,15 +911,27 @@ begin
       begin
         StartServiceAndWait('AppleT1SystemProtection', 15000);
       end;
+    end
+    else if gIsModifyMode then
+    begin
+      // Modify mode cleanup: remove Protection service if user unchecked it
+      if ServiceExists('AppleT1SystemProtection') then
+      begin
+        Log('Modify mode: removing unchecked AppleT1SystemProtection service...');
+        RunHidden('sc.exe', 'delete AppleT1SystemProtection');
+      end;
+      if FileExists(AppDir + '\protect\t1_protect_svc.exe') then
+        DeleteFile(AppDir + '\protect\t1_protect_svc.exe');
     end;
 
     gInstallSucceeded := True;
   end;
 end;
 
+// Always show the "Yes, restart now / No, restart later" decision before Finish
 function NeedRestart(): Boolean;
 begin
-  Result := gNeedsConfig2Reboot;
+  Result := True;
 end;
 
 // -----------------------------------------------------------------------------
@@ -597,60 +952,6 @@ begin
     if gProtectWasRunning then
       StartServiceAndWait('AppleT1SystemProtection', 15000);
   end;
-end;
-
-// -----------------------------------------------------------------------------
-// Helper: Remove ONLY matching T1 OEM driver packages via pnputil
-// (Never touches usbccgp.sys / oem5.inf or unrelated drivers)
-// -----------------------------------------------------------------------------
-procedure UninstallMatchingOemDrivers();
-var
-  OutFile, Line, LowerLine, CurrentOem, OrigName: string;
-  Lines: TArrayOfString;
-  I, ColonPos, Rc: Integer;
-begin
-  OutFile := ExpandConstant('{tmp}\t1_pnp_enum.txt');
-  if not Exec(ExpandConstant('{cmd}'), '/C ""' + ExpandConstant('{sys}\pnputil.exe') + '" /enum-drivers > "' + OutFile + '" 2>&1"', '', SW_HIDE, ewWaitUntilTerminated, Rc) then
-    Exit;
-
-  if not LoadStringsFromFile(OutFile, Lines) then
-  begin
-    DeleteFile(OutFile);
-    Exit;
-  end;
-
-  CurrentOem := '';
-  for I := 0 to GetArrayLength(Lines) - 1 do
-  begin
-    Line := Trim(Lines[I]);
-    LowerLine := Lowercase(Line);
-
-    if Pos('published name', LowerLine) = 1 then
-    begin
-      ColonPos := Pos(':', Line);
-      if ColonPos > 0 then
-        CurrentOem := Trim(Copy(Line, ColonPos + 1, Length(Line) - ColonPos));
-    end
-    else if Pos('original name', LowerLine) = 1 then
-    begin
-      ColonPos := Pos(':', Line);
-      if ColonPos > 0 then
-      begin
-        OrigName := Lowercase(Trim(Copy(Line, ColonPos + 1, Length(Line) - ColonPos)));
-        if (CurrentOem <> '') and
-           ((OrigName = 't1_touchid_wbdi.inf') or
-            (OrigName = 't1_ncm_winusb.inf') or
-            (OrigName = 't1_camera_winusb.inf')) then
-        begin
-          Log('Deleting OEM driver package: ' + CurrentOem + ' (' + OrigName + ')');
-          RunHidden('pnputil.exe', '/delete-driver ' + CurrentOem + ' /uninstall /force');
-          CurrentOem := '';
-        end;
-      end;
-    end;
-  end;
-
-  DeleteFile(OutFile);
 end;
 
 // -----------------------------------------------------------------------------
