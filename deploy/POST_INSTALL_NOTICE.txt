@@ -1,0 +1,21 @@
+Apple T1 Touch ID Bridge ? Post-Installation Guide
+==================================================
+
+1. RESTART IF PROMPTED (REQUIRED ON FIRST-TIME INSTALL)
+   If this is your first install on this MacBook, restart Windows now so the Apple T1
+   switches into USB Configuration 2 and automatically binds the Touch ID, CDC-NCM,
+   and optional FaceTime HD Camera drivers.
+
+2. ENROLL YOUR FINGERPRINTS
+   After rebooting, open:
+     Settings -> Accounts -> Sign-in options -> Windows Hello Fingerprint
+   You can enroll up to 3 fingerprints per user (Apple T1 Secure Enclave limit).
+
+3. DUAL-BOOTING WITH macOS
+   The Apple T1 xART anti-replay counter (record.xart) is monotonic. Whenever you
+   enroll or remove fingerprints in Windows and later boot into macOS, sign into macOS
+   once with your macOS password if prompted so macOS stays synchronized.
+
+4. IMPORTANT SAFETY REMINDER
+   Do not manually delete C:\ProgramData\T1TouchIDBridge\t1_state\ or fdr_backup\.
+   To remove this software cleanly, use Windows Settings -> Apps -> Apple T1 Touch ID Bridge.

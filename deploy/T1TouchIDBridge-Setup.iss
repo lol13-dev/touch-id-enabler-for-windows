@@ -1,6 +1,6 @@
 ﻿; =============================================================================
-; Apple T1 Touch ID Bridge â€” Single-File Inno Setup 6 Installer (v1.0.0-RC)
-; Target: MacBook Pro 15-inch A1707 (USB\VID_05AC&PID_8600, BridgeOS 14Y910)
+; Apple T1 Touch ID Bridge — Single-File Inno Setup 6 Installer (v1.0.0-RC)
+; Target: MacBook Pro 13"/15" Touch Bar (A1706 / A1707, USB\VID_05AC&PID_8600)
 ; OS:     Windows 10 22H2 x64 (Boot Camp)
 ; =============================================================================
 
@@ -26,6 +26,8 @@ AppPublisher={#AppPublisher}
 DefaultDirName={commonappdata}\T1TouchIDBridge
 DisableDirPage=yes
 DisableProgramGroupPage=yes
+InfoBeforeFile={#RepoRoot}\deploy\PRE_INSTALL_NOTICE.txt
+InfoAfterFile={#RepoRoot}\deploy\POST_INSTALL_NOTICE.txt
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -56,7 +58,7 @@ Name: "protect"; Description: "AppleT1SystemProtection Driver Guard Service (Rec
 Name: "camera";  Description: "FaceTime HD Camera WinUSB Driver & DirectShow/FrameServer Bridge (MI_00 / MI_01, Optional)"; Types: full
 
 [Tasks]
-Name: "disable_s3s4"; Description: "Disable S3 Sleep, S4 Hibernate, Hybrid Sleep && Fast Startup (Recommended for A1707 Display-Off Idle)"; Flags: unchecked
+Name: "disable_s3s4"; Description: "Disable S3 Sleep, S4 Hibernate && Hybrid Sleep (Recommended for A1706/A1707 Display-Off Idle)"; Flags: unchecked
 
 [Dirs]
 Name: "{app}\cert"
@@ -72,6 +74,10 @@ Name: "{app}\fdr_backup"
 ; --- Core Bridge Service & Signed Local Code-Signing Certificate ---
 Source: "{#StagingDir}\t1_bridge_svc.exe"; DestDir: "{app}"; Flags: ignoreversion restartreplace; Components: core
 Source: "{#CertFile}"; DestDir: "{app}\cert"; Flags: ignoreversion; Components: core
+
+; --- Microsoft-Signed VC++ Runtime DLLs for Clean Windows 10 Installs (never overwrites existing) ---
+Source: "{#RuntimeRoot}\python\vcruntime140.dll";   DestDir: "{sys}"; Flags: onlyifdoesntexist uninsneveruninstall; Components: core
+Source: "{#RuntimeRoot}\python\vcruntime140_1.dll"; DestDir: "{sys}"; Flags: onlyifdoesntexist uninsneveruninstall; Components: core
 
 ; --- WBDI Driver Package (MI_07, Rust core statically linked) + System32\WinBioPlugIns ---
 Source: "{#PkgDir}\t1_touchid_wbdi.inf"; DestDir: "{app}\drivers\wbdi"; Flags: ignoreversion; Components: core
@@ -104,7 +110,7 @@ Source: "{#RuntimeRoot}\site-packages\*"; DestDir: "{app}\site-packages"; \
 Source: "{#ProtectExe}"; DestDir: "{app}\protect"; Flags: ignoreversion restartreplace; Components: protect
 
 [Registry]
-; --- Windows Biometric Service (WbioSrvc) Database Registration ---
+; --- Windows Biometric Service (WbioSrvc) Database Registration (bare GUIDs for Format & DatabaseId) ---
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{{A17070DB-05AC-8600-9111-543142490001}"; ValueType: dword;  ValueName: "BiometricType";    ValueData: "8"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{{A17070DB-05AC-8600-9111-543142490001}"; ValueType: dword;  ValueName: "Attributes";       ValueData: "1"
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{{A17070DB-05AC-8600-9111-543142490001}"; ValueType: dword;  ValueName: "AutoCreate";       ValueData: "1"
@@ -117,7 +123,7 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{{A170
 ; --- WbioSrvc Virtual Sensor Registration ---
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}"; ValueType: string; ValueName: "Description";  ValueData: "Apple T1 iBridge Touch ID Biometric Sensor"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}"; ValueType: string; ValueName: "Manufacturer"; ValueData: "Apple Inc."
-Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}"; ValueType: string; ValueName: "Model";        ValueData: "T1 Touch ID (A1707)"
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}"; ValueType: string; ValueName: "Model";        ValueData: "T1 Touch ID (A1706/A1707)"
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}"; ValueType: string; ValueName: "SerialNumber"; ValueData: "A1707-T1-TOUCHID"
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}\Configurations\0"; ValueType: dword;  ValueName: "SensorMode";          ValueData: "1"
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}\Configurations\0"; ValueType: dword;  ValueName: "SystemSensor";        ValueData: "1"
@@ -126,8 +132,8 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Provider
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}\Configurations\0"; ValueType: string; ValueName: "StorageAdapterBinary"; ValueData: "t1_touchid_wbdi.dll"
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\WbioSrvc\Service Providers\Fingerprint\Virtual Sensors\{{A1707054-05AC-8600-A170-705431424900}\Configurations\0"; ValueType: string; ValueName: "DatabaseId";          ValueData: "A17070DB-05AC-8600-9111-543142490001"
 
-; --- Optional Task: Disable Fast Startup (HiberbootEnabled = 0) ---
-Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Power"; ValueType: dword; ValueName: "HiberbootEnabled"; ValueData: "0"; Tasks: disable_s3s4
+; --- Always Disable Fast Startup (required so USB Config 2 enumerates cleanly on cold boot) ---
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Power"; ValueType: dword; ValueName: "HiberbootEnabled"; ValueData: "0"; Components: core
 
 ; --- Optional Component: Prevent Windows Update Automatic Driver Overwrites ---
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching"; ValueType: dword; ValueName: "SearchOrderConfig"; ValueData: "0"; Components: protect
@@ -149,7 +155,7 @@ Filename: "{sys}\certutil.exe"; Parameters: "-addstore -f Root ""{app}\cert\T1To
 Filename: "{sys}\certutil.exe"; Parameters: "-addstore -f TrustedPublisher ""{app}\cert\T1TouchIDBridgeLocal.cer"""; \
   StatusMsg: "Installing T1TouchIDBridgeLocal certificate (TrustedPublisher)..."; Flags: runhidden; AfterInstall: PostCertSetup
 
-; --- Step 3c: Install Signed PnP Drivers (strictly MI_04, MI_05, MI_07; optional MI_00/MI_01) ---
+; --- Step 3c: Stage/Install Signed PnP Drivers (strictly MI_04, MI_05, MI_07; optional MI_00/MI_01) ---
 Filename: "{sys}\pnputil.exe"; Parameters: "/add-driver ""{app}\drivers\ncm\t1_ncm_winusb.inf"" /install"; \
   StatusMsg: "Installing CDC-NCM WinUSB driver (MI_04 / MI_05)..."; Flags: runhidden
 Filename: "{sys}\pnputil.exe"; Parameters: "/add-driver ""{app}\drivers\wbdi\t1_touchid_wbdi.inf"" /install"; \
@@ -161,7 +167,7 @@ Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\camera\t1_camera_dshow.d
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\camera\t1_camera_mfsource.dll"""; \
   StatusMsg: "Registering FaceTime HD Media Foundation source..."; Flags: runhidden; Components: camera
 
-; --- Step 5: Optional Task â€” Disable S3 Sleep, S4 Hibernate & Hybrid Sleep ---
+; --- Step 5: Optional Task — Disable S3 Sleep, S4 Hibernate & Hybrid Sleep ---
 Filename: "{sys}\powercfg.exe"; Parameters: "/hibernate off"; \
   StatusMsg: "Disabling Hibernate (S4)..."; Flags: runhidden; Tasks: disable_s3s4
 Filename: "{sys}\powercfg.exe"; Parameters: "/change standby-timeout-ac 0"; Flags: runhidden; Tasks: disable_s3s4
@@ -175,11 +181,13 @@ Filename: "{sys}\powercfg.exe"; Parameters: "/setactive SCHEME_CURRENT"; \
 const
   POLICY_RESTRICT_KEY = 'SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions';
   T1_USB_ENUM_KEY     = 'SYSTEM\CurrentControlSet\Enum\USB\VID_05AC&PID_8600';
+  T1_MI07_ENUM_KEY    = 'SYSTEM\CurrentControlSet\Enum\USB\VID_05AC&PID_8600&MI_07';
   WINBIO_DAT_NAME     = 'A17070DB-05AC-8600-9111-543142490001.DAT';
 
 var
   gInstallModifiedServices: Boolean;
   gInstallSucceeded: Boolean;
+  gNeedsConfig2Reboot: Boolean;
   gProtectWasRunning: Boolean;
   gSleepRecoveryWasRunning: Boolean;
   gBridgeWasRunning: Boolean;
@@ -282,7 +290,6 @@ end;
 
 // -----------------------------------------------------------------------------
 // Helper: Update existing service via sc config, or create if absent
-// (Eliminates ERROR_SERVICE_MARKED_FOR_DELETE 1072 during in-place upgrades)
 // -----------------------------------------------------------------------------
 procedure CreateOrUpdateService(const ServiceName, ConfigArgs: string);
 var
@@ -387,6 +394,7 @@ begin
   Result := '';
   gInstallModifiedServices := True;
   gInstallSucceeded        := False;
+  gNeedsConfig2Reboot      := False;
 
   gProtectWasRunning       := IsServiceRunning('AppleT1SystemProtection');
   gSleepRecoveryWasRunning := IsServiceRunning('T1SleepRecoverySvc');
@@ -397,10 +405,10 @@ begin
   StopServiceAndWait('AppleT1SystemProtection', 15000);
   LiftDenyDevicePolicyForPnP();
 
-  // 2. Stop T1SleepRecoverySvc (if present) so its shared python.exe releases libcrypto-3.dll
+  // 2. Stop T1SleepRecoverySvc (if present) so its shared python.exe releases DLL handles
   StopServiceAndWait('T1SleepRecoverySvc', 15000);
 
-  // 3. Stop FrameServer briefly if updating camera plugins (manual demand-start service)
+  // 3. Stop FrameServer briefly if updating camera plugins
   if WizardIsComponentSelected('camera') and IsServiceRunning('FrameServer') then
     StopServiceAndWait('FrameServer', 10000);
 
@@ -417,7 +425,6 @@ end;
 
 // -----------------------------------------------------------------------------
 // STEP 3 (POST-CERT): Read-only EFI FDRData extraction + USB Config 2
-// Runs right after certutil and strictly BEFORE pnputil / service start.
 // -----------------------------------------------------------------------------
 procedure ExtractFdrDataFromEfiReadOnly();
 var
@@ -463,23 +470,38 @@ end;
 
 procedure ConfigureUsbConfig2();
 var
-  SubKeys: TArrayOfString;
+  SubKeys, Mi07Keys: TArrayOfString;
   I: Integer;
   DevParamsKey: string;
+  CurVal: Cardinal;
 begin
   if not RegGetSubkeyNames(HKLM, T1_USB_ENUM_KEY, SubKeys) then
   begin
     Log('WARNING: Enum key not found: ' + T1_USB_ENUM_KEY);
+    gNeedsConfig2Reboot := True;
     Exit;
   end;
 
   for I := 0 to GetArrayLength(SubKeys) - 1 do
   begin
     DevParamsKey := T1_USB_ENUM_KEY + '\' + SubKeys[I] + '\Device Parameters';
+    if (not RegQueryDWordValue(HKLM, DevParamsKey, 'OriginalConfigurationValue', CurVal)) or (CurVal <> 1) then
+    begin
+      gNeedsConfig2Reboot := True;
+      Log('USB Config 2 was not previously active on ' + SubKeys[I] + '; reboot required.');
+    end;
+
     if RegWriteDWordValue(HKLM, DevParamsKey, 'OriginalConfigurationValue', 1) then
       Log('Set OriginalConfigurationValue = 1 on ' + DevParamsKey)
     else
       Log('WARNING: Could not write OriginalConfigurationValue on ' + DevParamsKey);
+  end;
+
+  // Also require a clean Config 2 boot if MI_07 has never enumerated yet
+  if (not RegGetSubkeyNames(HKLM, T1_MI07_ENUM_KEY, Mi07Keys)) or (GetArrayLength(Mi07Keys) = 0) then
+  begin
+    gNeedsConfig2Reboot := True;
+    Log('MI_07 has not enumerated yet; deferring guard lock until post-reboot Config 2 PnP binding.');
   end;
 end;
 
@@ -491,7 +513,6 @@ end;
 
 // -----------------------------------------------------------------------------
 // STEPS 4 & 6 (POST-INSTALL): Register/Start Services in Strict Dependency Order
-// Runs AFTER [Run] (icacls, certutil, pnputil, regsvr32, powercfg) finishes.
 // -----------------------------------------------------------------------------
 procedure CurStepChanged(CurStep: TSetupStep);
 var
@@ -501,24 +522,32 @@ begin
   begin
     AppDir := ExpandConstant('{app}');
 
-    // Step 4a: Register/Update & Start T1TouchIDBridge, wait until RUNNING
+    // Step 4a: Register/Update T1TouchIDBridge
     CreateOrUpdateService(
       'T1TouchIDBridge',
       'binPath= "' + AppDir + '\python\python.exe -u ' + AppDir + '\sim_python\t1_live_bridge.py --service --mode live-t1 --verbose --log-file ' + AppDir + '\t1_bridge_service.log" start= auto obj= LocalSystem DisplayName= "Apple T1 Touch ID Bridge Service"'
     );
     RunHidden('sc.exe', 'description T1TouchIDBridge "User-mode Apple T1 iBridge CDC-NCM, xART, and SEP bridge for Windows Hello Touch ID."');
     RunHidden('sc.exe', 'failure T1TouchIDBridge reset= 60 actions= restart/2000/restart/5000/restart/10000');
-    StartServiceAndWait('T1TouchIDBridge', 30000);
 
-    // Step 4b: Wire WbioSrvc dependency & start WbioSrvc
+    // Step 4b: Wire WbioSrvc dependency on T1TouchIDBridge
     RunHidden('sc.exe', 'config WbioSrvc start= auto depend= RpcSs/T1TouchIDBridge');
-    StartServiceAndWait('WbioSrvc', 15000);
 
-    // Step 4c: Resume T1SleepRecoverySvc if it was running before install
-    if gSleepRecoveryWasRunning then
-      StartServiceAndWait('T1SleepRecoverySvc', 15000);
+    if not gNeedsConfig2Reboot then
+    begin
+      StartServiceAndWait('T1TouchIDBridge', 30000);
+      StartServiceAndWait('WbioSrvc', 15000);
 
-    // Step 6: Optional AppleT1SystemProtection â€” Register & Start STRICTLY LAST
+      // Step 4c: Resume T1SleepRecoverySvc if it was running before install
+      if gSleepRecoveryWasRunning then
+        StartServiceAndWait('T1SleepRecoverySvc', 15000);
+    end
+    else
+    begin
+      Log('Config 2 reboot pending; services registered as AUTO_START and will launch after restart.');
+    end;
+
+    // Step 6: Optional AppleT1SystemProtection — Register & Start STRICTLY LAST
     if WizardIsComponentSelected('protect') then
     begin
       CreateOrUpdateService(
@@ -527,11 +556,27 @@ begin
       );
       RunHidden('sc.exe', 'description AppleT1SystemProtection "Protects Apple T1 (VID_05AC&PID_8600) WinUSB/WBDI bindings against Windows Update overwrites."');
       RunHidden('sc.exe', 'failure AppleT1SystemProtection reset= 60 actions= restart/5000/restart/10000/restart/30000');
-      StartServiceAndWait('AppleT1SystemProtection', 15000);
+
+      if gNeedsConfig2Reboot then
+      begin
+        // CRITICAL: On fresh Config 1 -> Config 2 installs, DO NOT start AppleT1SystemProtection
+        // before reboot; use delayed-auto so Windows PnP binds MI_04/MI_05/MI_07 first on boot.
+        Log('Fresh Config 2 install: setting AppleT1SystemProtection to delayed-auto (deferred until post-reboot).');
+        RunHidden('sc.exe', 'config AppleT1SystemProtection start= delayed-auto');
+      end
+      else
+      begin
+        StartServiceAndWait('AppleT1SystemProtection', 15000);
+      end;
     end;
 
     gInstallSucceeded := True;
   end;
+end;
+
+function NeedRestart(): Boolean;
+begin
+  Result := gNeedsConfig2Reboot;
 end;
 
 // -----------------------------------------------------------------------------
