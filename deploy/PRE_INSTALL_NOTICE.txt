@@ -1,0 +1,25 @@
+Apple T1 Touch ID Bridge ? Pre-Installation Notes (v1.0.0-RC)
+=============================================================
+
+SUPPORTED HARDWARE & OS
+- MacBook Pro 15-inch with Touch Bar (A1707, 2016-2017) ? Verified
+- MacBook Pro 13-inch with Touch Bar (A1706, 2016-2017) ? Supported (same Apple T1 chip)
+- Windows 10 22H2 (x64) via Apple Boot Camp
+- NOT supported on A1708 (non-Touch Bar), 2018-2020 Apple T2 Macs, or Apple Silicon Macs.
+
+BEFORE YOU INSTALL
+1. Apple Boot Camp Support Software must already be installed so the Apple USB
+   Composite Device (VID_05AC&PID_8600) is present.
+2. Ensure macOS on this MacBook has been updated at least once (macOS Catalina or newer)
+   so the Apple EFI partition contains factory FDRData and BridgeOS 14Y910.
+3. Configure a Windows Hello PIN in Settings -> Accounts -> Sign-in options first;
+   Windows 10 requires a PIN before enabling Windows Hello Fingerprint.
+
+WHAT THIS INSTALLER DOES
+- Installs the local T1TouchIDBridgeLocal code-signing certificate into LocalMachine
+  Root and TrustedPublisher so the signed WinUSB and WBDI drivers can load.
+- Reads factory FDRData from the Apple EFI partition read-only (never writes to EFI).
+- Enables USB Configuration 2 on the Apple T1 and disables Windows Fast Startup
+  (HiberbootEnabled = 0) so Touch ID survives cold boots.
+- Preserves any existing enrolled fingerprints (t1_state\, fdr_backup\, WinBioDatabase)
+  and snapshots them before upgrading.
